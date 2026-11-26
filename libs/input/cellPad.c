@@ -184,6 +184,34 @@ static PadRumble s_rumble[PAD_MAX_HOST_PORTS];
 
 static unsigned long long pad_now_ms(void);
 
+/* PAD_STAT=1 (diagnostic): every 10 s, how the title reads port 0 -- reads,
+ * the gap between reads, packets, how long after the host first showed a
+ * button change the title was handed it -- plus the SDL poll cost and the
+ * rumble traffic. For "input latency feels uneven". */
+static int s_pstat = -1, s_pstat_edges = -1;
+static struct {
+    unsigned long long t0, last_read, edge_us;
+    unsigned reads, packets, edges, gap_max_us, lat_max_us, poll_max_us;
+    unsigned long long gap_sum_us, lat_sum_us, poll_sum_us;
+    unsigned polls, act_calls, act_changed, gap_hist[5];
+    u16 seen_btn, given_btn;
+} s_ps;
+static unsigned long long pad_now_us(void)
+{
+#ifdef _WIN32
+    return (unsigned long long)GetTickCount64() * 1000ull;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long long)ts.tv_sec * 1000000ull + (unsigned long long)ts.tv_nsec / 1000ull;
+#endif
+}
+static int pad_stat_on(void)
+{
+    if (s_pstat < 0) { const char* e = getenv("PAD_STAT"); s_pstat = e && *e && *e != '0'; }
+    return s_pstat;
+}
+
 /* The two host motor levels (0-65535) for a PS3 actuator request. */
 static void pad_rumble_levels(u8 small_on, u8 large, u16* lo, u16* hi)
 {
@@ -715,6 +743,10 @@ static void pad_sdl_scan(void)
         fprintf(stderr, "[cellPad] SDL controller %s on port %d: %s (instance %d)%s\n",
                 back ? "reconnected" : "connected", port, name ? name : "?", (int)id,
                 SDL_GameControllerHasRumble(gc) ? "" : " (no rumble)");
+        if (pad_stat_on()) {
+            const char* path = SDL_GameControllerPath(gc);
+            fprintf(stderr, "[cellPad] PAD_STAT: port %d device path %s\n", port, path ? path : "?");
+        }
     }
 }
 
@@ -747,8 +779,14 @@ static void pad_sdl_hotplug(int force)
 
 static void pad_poll_sdl2(void)
 {
+    const unsigned long long ps_t = pad_stat_on() ? pad_now_us() : 0;
     SDL_GameControllerUpdate();
     pad_sdl_hotplug(0);
+    if (ps_t) {
+        const unsigned d = (unsigned)(pad_now_us() - ps_t);
+        s_ps.polls++; s_ps.poll_sum_us += d;
+        if (d > s_ps.poll_max_us) s_ps.poll_max_us = d;
+    }
 
     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
         SDL_GameController* gc = s_sdl_controllers[i];
@@ -787,6 +825,16 @@ static void pad_poll_sdl2(void)
         if (rt > 3000) btns |= CELL_PAD_CTRL_R2;
 
         s_host_state[i].buttons = btns;
+        if (ps_t && i == 0 && btns != s_ps.seen_btn) {
+            if (s_pstat_edges < 0) { const char* e = getenv("PAD_STAT"); s_pstat_edges = e && atoi(e) >= 2; }
+            if (s_pstat_edges) {   /* PAD_STAT=2: each change, on the clock evdev stamps events with */
+                struct timespec rt; clock_gettime(CLOCK_REALTIME, &rt);
+                fprintf(stderr, "[PAD_EDGE] realtime %lld.%06ld buttons 0x%04X -> 0x%04X\n",
+                        (long long)rt.tv_sec, rt.tv_nsec / 1000, s_ps.seen_btn, btns);
+            }
+            s_ps.seen_btn = btns;
+            if (!s_ps.edge_us) s_ps.edge_us = ps_t;
+        }
 
         /* Analog sticks */
         s_host_state[i].analog_lx = pad_sdl_axis_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTX));
@@ -1060,6 +1108,46 @@ skip_inject: ;
             else                        s_data_fresh[port_no] = 0;
         }
     }
+    if (port_no == 0 && pad_stat_on()) {
+        const unsigned long long now = pad_now_us();
+        if (!s_ps.t0) s_ps.t0 = now;
+        if (s_ps.last_read) {
+            const unsigned g = (unsigned)(now - s_ps.last_read);
+            s_ps.gap_sum_us += g;
+            if (g > s_ps.gap_max_us) s_ps.gap_max_us = g;
+            s_ps.gap_hist[g < 10000 ? 0 : g < 20000 ? 1 : g < 35000 ? 2 : g < 50000 ? 3 : 4]++;
+        }
+        s_ps.last_read = now;
+        s_ps.reads++;
+        if (data->len) {
+            s_ps.packets++;
+            if (hs->buttons != s_ps.given_btn) {
+                s_ps.given_btn = hs->buttons;
+                if (s_ps.edge_us) {
+                    const unsigned l = (unsigned)(now - s_ps.edge_us);
+                    s_ps.edges++; s_ps.lat_sum_us += l;
+                    if (l > s_ps.lat_max_us) s_ps.lat_max_us = l;
+                    s_ps.edge_us = 0;
+                }
+            }
+        }
+        if (now - s_ps.t0 >= 10000000ull) {
+            const unsigned gaps = s_ps.reads > 1 ? s_ps.reads - 1 : 1;
+            fprintf(stderr, "[PAD_STAT] 10s: reads %u (packets %u) gap mean %.1f max %.1f ms "
+                    "[<10 %u, <20 %u, <35 %u, <50 %u, >=50 %u] | press->read %u, mean %.1f max %.1f ms "
+                    "| sdl poll %u, mean %.2f max %.2f ms | rumble calls %u changed %u\n",
+                    s_ps.reads, s_ps.packets, s_ps.gap_sum_us / 1000.0 / gaps, s_ps.gap_max_us / 1000.0,
+                    s_ps.gap_hist[0], s_ps.gap_hist[1], s_ps.gap_hist[2], s_ps.gap_hist[3], s_ps.gap_hist[4],
+                    s_ps.edges, s_ps.edges ? s_ps.lat_sum_us / 1000.0 / s_ps.edges : 0.0, s_ps.lat_max_us / 1000.0,
+                    s_ps.polls, s_ps.polls ? s_ps.poll_sum_us / 1000.0 / s_ps.polls : 0.0, s_ps.poll_max_us / 1000.0,
+                    s_ps.act_calls, s_ps.act_changed);
+            const unsigned long long keep_last = s_ps.last_read, keep_edge = s_ps.edge_us;
+            const u16 keep_seen = s_ps.seen_btn, keep_given = s_ps.given_btn;
+            memset(&s_ps, 0, sizeof s_ps);
+            s_ps.t0 = now; s_ps.last_read = keep_last; s_ps.edge_us = keep_edge;
+            s_ps.seen_btn = keep_seen; s_ps.given_btn = keep_given;
+        }
+    }
     /* button[0] is reserved and 0 on hardware; button[1] carries the pad mode
      * in its high nibble (0x7) and len/2 in its low one. GH3 drops any packet
      * whose button[0] is non-zero -- with len (8) there, every press was
@@ -1133,7 +1221,8 @@ skip_inject: ;
                   data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= (u16)((ev[i].mask >> 8) & 0xFF);
                   static int said[256];
                   if (!said[i]) { said[i] = 1;
-                      printf("[cellPad] PAD_SCRIPT t=%.1fs press 0x%04X\n", ev[i].t, ev[i].mask); }
+                      printf("[cellPad] PAD_SCRIPT t=%.1fs press 0x%04X (CLOCK_MONOTONIC %.3f)\n",
+                             ev[i].t, ev[i].mask, pad_now_us() / 1e6); }
               }
           }
       } }
@@ -1585,6 +1674,10 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
     u16 lo, hi;
     pad_rumble_levels(param->motor[CELL_PAD_ACTUATOR_PARAM_SMALL],
                       param->motor[CELL_PAD_ACTUATOR_PARAM_LARGE], &lo, &hi);
+    if (port_no == 0 && pad_stat_on()) {
+        s_ps.act_calls++;
+        if (lo != s_rumble[0].lo || hi != s_rumble[0].hi) s_ps.act_changed++;
+    }
     s_rumble[port_no].lo = lo;
     s_rumble[port_no].hi = hi;
 
