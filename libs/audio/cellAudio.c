@@ -191,6 +191,8 @@ static int audio_backend_init(void)
         printf("[cellAudio] SDL_OpenAudioDevice failed: %s\n", SDL_GetError());
         return -1;
     }
+    printf("[cellAudio] SDL device (%s): %d Hz, %u ch, period %u samples\n",
+           SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "?", have.freq, have.channels, have.samples);
 
     SDL_PauseAudioDevice(s_sdl_audio_dev, 0); /* Start playback */
     return 0;
@@ -204,20 +206,38 @@ static void audio_backend_shutdown(void)
     }
 }
 
+/* How far ahead of the device the queue is kept, in samples. Four blocks (~21 ms) by default.
+ * SDL's audio thread takes the queue in chunks of the device period, and pads a chunk the
+ * queue cannot fill with silence; when the sound server runs a longer period (PipeWire raised
+ * its quantum while a browser played a video, 2026-11-27) four blocks are less than one chunk:
+ * every chunk was half silence and the mixer, paced on the queue, ran at ~96 of 187.5
+ * blocks/s (choppy, stretched sound, the game's audio clock at half speed). So the target
+ * grows to the largest drop seen in one step plus two blocks (up to 8192 samples). */
+static u32 s_sdl_target = CELL_AUDIO_BLOCK_SAMPLES * 4, s_sdl_last_q;
 static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
 {
     if (s_sdl_audio_dev) {
         SDL_QueueAudio(s_sdl_audio_dev, stereo_samples,
                        num_samples * 2 * sizeof(float));
+        s_sdl_last_q += num_samples;
     }
 }
 
-/* SDL queues without bound: keep about four blocks ahead of the device. */
+/* SDL queues without bound: keep the target ahead of the device. */
 static int audio_backend_room(void)
 {
     if (!s_sdl_audio_dev) return -1;
-    return SDL_GetQueuedAudioSize(s_sdl_audio_dev) / (2 * sizeof(float)) <
-           CELL_AUDIO_BLOCK_SAMPLES * 4 ? CELL_AUDIO_BLOCK_SAMPLES : 0;
+    const u32 q = SDL_GetQueuedAudioSize(s_sdl_audio_dev) / (2 * sizeof(float));
+    if (q < s_sdl_last_q) {
+        const u32 drop = s_sdl_last_q - q, want = drop + CELL_AUDIO_BLOCK_SAMPLES * 2;
+        if (want > s_sdl_target && s_sdl_target < 8192u) {
+            s_sdl_target = want > 8192u ? 8192u : want;
+            fprintf(stderr, "[cellAudio] device took %u samples at once: queue target now %u samples (%.1f ms)%c",
+                    drop, s_sdl_target, s_sdl_target * 1000.0 / CELL_AUDIO_SAMPLE_RATE, 10);
+        }
+    }
+    s_sdl_last_q = q;
+    return q < s_sdl_target ? CELL_AUDIO_BLOCK_SAMPLES : 0;
 }
 
 static void audio_backend_wait(void) { SDL_Delay(1); }
