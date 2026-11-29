@@ -152,6 +152,76 @@ void spurs_policy_release_instance(uint32_t ea)
     ReleaseSRWLockExclusive(&s_pm_directory_lock);
 }
 
+/* Stall-dump helper (cellSpurs_debug_dump): what the resident policy-module
+ * context of (instance ea, wid, lane) is doing. Racy reads, no locks. The WWS
+ * PM's pipeline words are at LS 0x12A0 (loadJobState), 0x12C0 nextLoadJobNum,
+ * 0x12D0 loadJobNum, 0x12E0 runJobNum, 0x12F0 storeJobNum; 0x14E0 = the last
+ * dependency line it fetched. */
+void spurs_policy_debug_lane(uint32_t ea, uint32_t wid, uint32_t lane, const char* tag)
+{
+    if (wid >= 32 || lane >= 6) return;
+    for (unsigned i = 0; i < SPURS_PM_INSTANCES; i++) {
+        struct PmInstance* pi = &s_pm_instances[i];
+        if (!pi->used || pi->ea != ea) continue;
+        spu_context* c = pi->slots[wid][lane].ctx;
+        if (!c || !c->ls) return;
+        const uint8_t* L = c->ls;
+        #define W(o) ((uint32_t)L[(o)] << 24 | (uint32_t)L[(o)+1] << 16 | (uint32_t)L[(o)+2] << 8 | L[(o)+3])
+        fprintf(stderr, "[%s]     pm lane %u wid %u: pc %05X lr %05X r3 %08X sp %05X status %X ovl %d depth %u "
+                "mfc lsa %05X ea %08X size %X tag %u mask %X stat %X resv %08X/%d liststall %X\n",
+                tag, lane, wid, c->pc & SPU_LS_MASK, c->gpr[0]._u32[0] & SPU_LS_MASK, c->gpr[3]._u32[0],
+                c->gpr[1]._u32[0] & SPU_LS_MASK, c->status, c->resident_ovl, c->host_depth, c->mfc_lsa,
+                c->mfc_eal, c->mfc_size, c->mfc_tag, c->mfc_tag_mask, c->mfc_tag_status, c->resv_ea,
+                c->resv_valid, c->list_stall_mask);
+        fprintf(stderr, "[%s]     pm LS 12A0 %08X 12C0 %08X 12D0 %08X 12E0 %08X 12F0 %08X 13F0 %08X | 14E0 %08X %08X %08X %08X"
+                " | 1270 %08X 1280 %08X 14B0 %08X %08X %08X %08X\n", tag,
+                W(0x12A0), W(0x12C0), W(0x12D0), W(0x12E0), W(0x12F0), W(0x13F0),
+                W(0x14E0), W(0x14E4), W(0x14E8), W(0x14EC), W(0x1270), W(0x1280),
+                W(0x14B0), W(0x14B4), W(0x14B8), W(0x14BC));
+        fprintf(stderr, "[%s]     pm gpr r2-r95 (preferred words; may lag registers the lifted code keeps on the host):", tag);
+        for (int r = 2; r < 96; r++) fprintf(stderr, "%s%08X", (r - 2) % 16 ? " " : "\n[pm-gpr]       ", c->gpr[r]._u32[0]);
+        fputc('\n', stderr);
+        /* The job's stack frame: a job module keeps its parameters and buffer handles there
+         * (LittleBigPlanet 2's post-effect filter, overlay 228: params at sp+0x30, buffer
+         * handles at sp+0xB0.., stream remaining/offset at sp+0x48/0x44). */
+        const uint32_t sp = c->gpr[1]._u32[0] & SPU_LS_MASK;
+        if (sp && sp + 0x140 <= SPU_LS_SIZE) {
+            for (uint32_t o = 0; o < 0x140; o += 4)
+                fprintf(stderr, "%s%08X", (o % 0x20) ? " " : (o ? "\n[pm-sp]   " : "[pm-sp]   "), W(sp + o));
+            fputc('\n', stderr);
+        }
+        /* Overlay 228 in its span walk (0x4340..0x46DC): the row table it reads is at
+         * LS r35 + (r42 + row) * 64, 32 rows of up to 32 (start, end) byte pairs; a row
+         * ends at a pair whose end byte is 0. r36 = pair index, r38 = row. Print the block. */
+        const uint32_t pc = c->pc & SPU_LS_MASK;
+        if (c->resident_ovl == 228 && pc >= 0x4340 && pc < 0x46DC) {
+            const uint32_t tb = (c->gpr[35]._u32[0] + (c->gpr[42]._u32[0] << 6)) & SPU_LS_MASK;
+            fprintf(stderr, "[pm-span] r35 %05X r42 %X r36 %X r38 %d r39 %X r32 %d r33 %d -> block %05X\n",
+                    c->gpr[35]._u32[0], c->gpr[42]._u32[0], c->gpr[36]._u32[0], (int)c->gpr[38]._u32[0],
+                    c->gpr[39]._u32[0], (int)c->gpr[32]._u32[0], (int)c->gpr[33]._u32[0], tb);
+            if (tb + 0x800 <= SPU_LS_SIZE)
+                for (uint32_t row = 0; row < 32; row++) {
+                    fprintf(stderr, "[pm-span] %2u", row);
+                    for (uint32_t k = 0; k < 64; k += 4) fprintf(stderr, " %08X", W(tb + row * 64 + k));
+                    fputc('\n', stderr);
+                }
+        }
+        #undef W
+        return;
+    }
+}
+uint32_t spurs_policy_lane_pc(uint32_t ea, uint32_t wid, uint32_t lane)
+{
+    if (wid >= 32 || lane >= 6) return 0;
+    for (unsigned i = 0; i < SPURS_PM_INSTANCES; i++) {
+        struct PmInstance* pi = &s_pm_instances[i];
+        if (!pi->used || pi->ea != ea) continue;
+        spu_context* c = pi->slots[wid][lane].ctx;
+        return c ? (__atomic_load_n(&c->pc, __ATOMIC_RELAXED) & SPU_LS_MASK) : 0;
+    }
+    return 0;
+}
+
 int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
                           const uint8_t* pm_host, uint32_t pm_size,
                           uint64_t wkl_data, uint32_t wid, uint32_t spurs_ea,

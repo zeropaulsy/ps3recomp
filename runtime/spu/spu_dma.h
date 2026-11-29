@@ -201,6 +201,68 @@ static inline int mfc_diag_on(void)
     return __builtin_expect(d != 0, 0) && (d > 0 || mfc_diag_settle());
 }
 
+/* SPU_WRITE_WATCH_SCAN=<word>[,<word>...] (hex, up to 8): on a [wwatch] hit (at most once per
+ * 3 s, 8 times per run), search accessible guest memory 0x00010000..0x40000000 (walked a region
+ * at a time with VirtualQuery; nothing is committed) for each value as an aligned big-endian
+ * word, printing every address holding one with 8 words either side. Run at the moment a job
+ * writes a watched range, it finds the job's live descriptor and the game objects that keep the
+ * same pointer (who handed the job that address). SPU_WRITE_WATCH_SCAN_OVL=<ovl> (decimal) scans
+ * only on hits by that resident job overlay. */
+static SPU_NOINLINE_COLD void mfc_diag_scan(uint32_t hit_ea, int ovl)
+{
+    extern unsigned long long ps3_ms_now(void);
+    static int s_ovl = -2;
+    if (s_ovl == -2) { const char* o = getenv("SPU_WRITE_WATCH_SCAN_OVL"); s_ovl = o ? atoi(o) : -1; }
+    if (s_ovl >= 0 && ovl != s_ovl) return;
+    static int s_n = -1; static uint32_t s_v[8]; static unsigned long long s_last; static int s_done;
+    if (s_n < 0) {
+        const char* e = getenv("SPU_WRITE_WATCH_SCAN"); s_n = 0;
+        while (e && *e && s_n < 8) { char* d; s_v[s_n++] = (uint32_t)strtoul(e, &d, 16);
+                                     e = (*d == ',') ? d + 1 : NULL; }
+    }
+    const unsigned long long now = ps3_ms_now();
+    if (!s_n || s_done >= 8 || (s_last && now - s_last < 3000)) return;
+    s_last = now; s_done++;
+    /* plus the EA of the transfer that set it off (the job's destination as it holds it) */
+    uint32_t v[9], be[9]; int n = 0;
+    for (int i = 0; i < s_n; i++) v[n++] = s_v[i];
+    { int dup = 0; for (int i = 0; i < n; i++) dup |= v[i] == hit_ea; if (!dup) v[n++] = hit_ea; }
+    for (int i = 0; i < n; i++) be[i] = __builtin_bswap32(v[i]);
+    unsigned hits = 0; unsigned long long scanned = 0;
+    fprintf(stderr, "[wscan] %llu ms scan %d:", now, s_done);
+    for (int i = 0; i < n; i++) fprintf(stderr, " %08X", v[i]);
+    fputc('\n', stderr);
+    uint64_t a = 0x00010000u;
+    while (a < 0x40000000u) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (VirtualQuery(vm_base + a, &mbi, sizeof mbi) == 0) break;
+        uint64_t end = (uint64_t)((uint8_t*)mbi.BaseAddress - vm_base) + mbi.RegionSize;
+        if (end <= a) break;
+        if (end > 0x40000000u) end = 0x40000000u;
+        if (mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
+            const uint32_t* w = (const uint32_t*)(vm_base + a);
+            const uint64_t nw = (end - a) / 4;
+            scanned += end - a;
+            for (uint64_t k = 0; k < nw; k++)
+                for (int i = 0; i < n; i++)
+                    if (w[k] == be[i] && hits < 400) {
+                        const uint32_t at = (uint32_t)(a + 4 * k);
+                        fprintf(stderr, "[wscan]   %08X at %08X:", v[i], at);
+                        for (int j = -8; j < 8; j++) {
+                            const int64_t o = (int64_t)k + j;
+                            fprintf(stderr, "%s%08X", j == 0 ? " [" : (j == 1 ? "] " : " "),
+                                    (o >= 0 && (uint64_t)o < nw) ? __builtin_bswap32(w[o]) : 0u);
+                        }
+                        fputc('\n', stderr);
+                        hits++;
+                    }
+        }
+        a = end;
+    }
+    fprintf(stderr, "[wscan] %llu ms scan %d done: %u hits, %llu MB scanned\n", ps3_ms_now(), s_done,
+            hits, scanned >> 20);
+}
+
 /* Every command as issued, SDCRZ included. */
 static SPU_NOINLINE_COLD void mfc_diag_issue(spu_context* spu, uint32_t lsa, uint64_t ea, uint32_t size, uint32_t cmd)
 {
@@ -210,22 +272,33 @@ static SPU_NOINLINE_COLD void mfc_diag_issue(spu_context* spu, uint32_t lsa, uin
      * SPU, image, pc, command, tag, range and the 32-bit word that lands on
      * the watched address. SPU_WRITE_WATCH_AFTER=<s> starts it late. Shows
      * who writes a shared buffer or a GCM label, and in what order. */
-    { static int s_ww = -1; static uint32_t s_wa[8]; static int s_wn; static unsigned long long s_wt;
+    /* An entry <ea>+<len> (hex) watches a range: every transfer that touches it,
+     * logged at the transfer's own address (the stall dump's event ring gets it too,
+     * through the weak lbp2_ev_add, kind 8). */
+    { static int s_ww = -1; static uint32_t s_wa[8], s_wl[8]; static int s_wn; static unsigned long long s_wt;
       extern unsigned long long ps3_ms_now(void);
+      extern void lbp2_ev_add(uint32_t, uint32_t, uint32_t) __attribute__((weak));
       if (s_ww < 0) {
           const char* e = getenv("SPU_WRITE_WATCH"); s_ww = 0;
-          while (e && *e && s_wn < 8) { char* d; s_wa[s_wn++] = (uint32_t)strtoul(e, &d, 16);
-                                        e = (*d == ',') ? d + 1 : NULL; }
+          while (e && *e && s_wn < 8) { char* d; s_wa[s_wn] = (uint32_t)strtoul(e, &d, 16); s_wl[s_wn] = 0;
+                                        if (*d == '+') s_wl[s_wn] = (uint32_t)strtoul(d + 1, &d, 16);
+                                        s_wn++; e = (*d == ',') ? d + 1 : NULL; }
           if (s_wn) { s_ww = 1; const char* a = getenv("SPU_WRITE_WATCH_AFTER");
                       s_wt = ps3_ms_now() + (a ? (unsigned long long)(atof(a) * 1000.0) : 0ull); }
       }
       const uint32_t c16 = cmd & 0xFFFFu;
       if (s_ww && (mfc_is_put(c16) || c16 == MFC_SDCRZ_CMD)) {
           for (int i = 0; i < s_wn; i++) {
-              const uint32_t w = s_wa[i];
-              if ((uint32_t)ea > w || (uint32_t)ea + size <= w) continue;
+              uint32_t w = s_wa[i];
+              if (s_wl[i]) {
+                  if ((uint32_t)ea >= w + s_wl[i] || (uint32_t)ea + size <= w) continue;
+                  if ((uint32_t)ea > w) w = (uint32_t)ea;
+              } else if ((uint32_t)ea > w || (uint32_t)ea + size <= w) continue;
               const unsigned long long now = ps3_ms_now();
               if (now < s_wt) break;
+              if (lbp2_ev_add)
+                  lbp2_ev_add(8, (uint32_t)ea, (uint32_t)(spu->resident_ovl & 0x3FF) << 22 |
+                              (uint32_t)(spu->ls[0x1DF] & 0x1F) << 17 | (size > 0x1FFFFu ? 0x1FFFFu : size));
               uint32_t val = 0;
               if (c16 != MFC_SDCRZ_CMD) {
                   const uint8_t* q = &spu->ls[(lsa + (w - (uint32_t)ea)) & SPU_LS_MASK];
@@ -235,6 +308,7 @@ static SPU_NOINLINE_COLD void mfc_diag_issue(spu_context* spu, uint32_t lsa, uin
                       now, w, spu->ls[0x1DF], spu->image_id, spu->resident_ovl, (void*)spu,
                       (uint32_t)spu->pc & SPU_LS_MASK, c16,
                       spu->mfc_tag & 31u, (uint32_t)ea, size, val);
+              mfc_diag_scan((uint32_t)ea, spu->resident_ovl);
           }
       } }
     /* SPU_OVL_IO_LOG=<ovl>[,<ovl>...] (decimal overlay image ids, up to 8):

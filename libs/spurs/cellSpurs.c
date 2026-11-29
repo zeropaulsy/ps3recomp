@@ -464,6 +464,10 @@ struct SpursPmSlot {
     u32 spu_num, wid, ea, pm_size;
     spu_lifted_entry_fn fn;
     int image_id, busy;
+    const void* recent;   /* the worker thread's recent-pc ring (stall dumps) */
+#ifndef _WIN32
+    pthread_t self; int self_set;   /* the worker's pthread, for stall-dump sampling */
+#endif
     const uint8_t* pm;
     u64 data;
     HANDLE thread;
@@ -2056,6 +2060,10 @@ static DWORD WINAPI spurs_pm_worker(LPVOID p)
     { ULONG g = 256 * 1024; SetThreadStackGuarantee(&g); }
 #endif
     ps3_tprof_thread('S', (uint32_t)slot->spu_num);
+    { extern const void* spu_recent_self(void); slot->recent = spu_recent_self(); }
+#ifndef _WIN32
+    slot->self = pthread_self(); __atomic_store_n(&slot->self_set, 1, __ATOMIC_RELEASE);
+#endif
     const int own = spurs_slot_wake();
     SRWLOCK* hl = &si->slot_lock[slot->spu_num];
     CONDITION_VARIABLE* hw = &si->slot_wake[slot->spu_num];
@@ -2378,6 +2386,63 @@ s32 cellSpursWakeUp(CellSpurs* spurs)
  * enabled workloads (state, readyCount, signal, active/maxContention, idle
  * back-off). Reads without locks: meant for a stalled process (a title's stall
  * watchdog), where a racy snapshot beats one that can block. */
+#ifndef _WIN32
+#include <signal.h>
+#include <execinfo.h>
+#include <ucontext.h>
+#include <dlfcn.h>
+#include <unistd.h>
+/* Stall dumps: interrupt a busy lane's host thread (SIGRTMIN+6) and record
+ * where it is (RIP + a short unwind), several times, so a lane spinning in
+ * lifted job code names the host function it loops in. Offsets are relative
+ * to the executable's load base: resolve with addr2line -f -e <binary>. */
+static void* volatile s_samp_fr[12];
+static volatile int s_samp_n, s_samp_done;
+static volatile unsigned long s_samp_rip;
+static void spurs_sample_handler(int sig, siginfo_t* si, void* uc)
+{
+    (void)sig; (void)si;
+    const ucontext_t* u = (const ucontext_t*)uc;
+#if defined(__x86_64__)
+    s_samp_rip = u ? (unsigned long)u->uc_mcontext.gregs[REG_RIP] : 0ul;
+#else
+    (void)u; s_samp_rip = 0;
+#endif
+    void* fr[12]; int n = backtrace(fr, 12);
+    for (int i = 0; i < n; i++) s_samp_fr[i] = fr[i];
+    s_samp_n = n;
+    __atomic_store_n(&s_samp_done, 1, __ATOMIC_RELEASE);
+}
+static void spurs_sample_lane(pthread_t th, struct SpursInst* si, u32 sn, const char* tag)
+{
+    static int installed;
+    if (!installed) {
+        struct sigaction sa; memset(&sa, 0, sizeof sa);
+        sa.sa_sigaction = spurs_sample_handler; sa.sa_flags = SA_SIGINFO | SA_RESTART;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGRTMIN + 6, &sa, NULL);
+        void* w[2]; backtrace(w, 2);   /* load libgcc outside the handler */
+        installed = 1;
+    }
+    Dl_info di; unsigned long base = 0;
+    if (dladdr((void*)&spurs_sample_lane, &di)) base = (unsigned long)di.dli_fbase;
+    extern uint32_t spurs_policy_lane_pc(uint32_t, uint32_t, uint32_t);
+    for (int k = 0; k < 8; k++) {
+        __atomic_store_n(&s_samp_done, 0, __ATOMIC_RELEASE);
+        if (pthread_kill(th, SIGRTMIN + 6)) { fprintf(stderr, "[%s]       pthread_kill failed\n", tag); return; }
+        for (int w = 0; w < 200 && !__atomic_load_n(&s_samp_done, __ATOMIC_ACQUIRE); w++) usleep(1000);
+        const u32 pc = spurs_policy_lane_pc(si->ea, si->slots[sn].wid, sn);
+        if (!__atomic_load_n(&s_samp_done, __ATOMIC_ACQUIRE)) {
+            fprintf(stderr, "[%s]       sample %d: no answer (spu pc %05X)\n", tag, k, pc); continue;
+        }
+        fprintf(stderr, "[%s]       sample %d: spu pc %05X rip +%lx bt:", tag, k, pc, s_samp_rip - base);
+        for (int i = 0; i < s_samp_n; i++) fprintf(stderr, " +%lx", (unsigned long)s_samp_fr[i] - base);
+        fputc('\n', stderr);
+        usleep(15000);
+    }
+}
+#endif
+
 void cellSpurs_debug_dump(const char* tag)
 {
     for (int i = 0; i < MAX_SPURS_INST; i++) {
@@ -2391,6 +2456,18 @@ void cellSpurs_debug_dump(const char* tag)
             struct SpursPmSlot* s = &si->slots[sn];
             fprintf(stderr, "[%s]   lane %u busy %d wid %u img %d\n", tag, sn,
                     __atomic_load_n(&s->busy, __ATOMIC_ACQUIRE), s->wid, s->image_id);
+            if (__atomic_load_n(&s->busy, __ATOMIC_ACQUIRE)) {
+                extern void spurs_policy_debug_lane(uint32_t, uint32_t, uint32_t, const char*);
+                extern unsigned spu_recent_pcs_of(const void*, uint32_t*, unsigned);
+                spurs_policy_debug_lane(ea, s->wid, sn, tag);
+                uint32_t r[32]; unsigned n = spu_recent_pcs_of(s->recent, r, 32);
+                fprintf(stderr, "[%s]     recent:", tag);
+                for (unsigned k = 0; k < n; k++) fprintf(stderr, " %05X", r[k]);
+                fputc('\n', stderr);
+#ifndef _WIN32
+                if (__atomic_load_n(&s->self_set, __ATOMIC_ACQUIRE)) spurs_sample_lane(s->self, si, sn, tag);
+#endif
+            }
         }
         const u32 nwid = si->is2 ? SPURS_MAX_WID : 16u;
         for (u32 wid = 0; wid < nwid; wid++) {

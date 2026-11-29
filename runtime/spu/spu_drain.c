@@ -70,6 +70,18 @@ unsigned spu_recent_pcs(uint32_t* out, unsigned max)
     for (unsigned i = 0; i < k; i++) out[i] = t_recent.pc[(t_recent.n - k + i) & 31];
     return k;
 }
+/* The calling thread's ring, and a racy read of another thread's: a stall dump
+ * reads a stuck lane's ring from the watchdog thread (cellSpurs_debug_dump). */
+const void* spu_recent_self(void) { return &t_recent; }
+unsigned spu_recent_pcs_of(const void* h, uint32_t* out, unsigned max)
+{
+    const spu_recent_history* r = (const spu_recent_history*)h;
+    if (!r) return 0;
+    const uint32_t total = __atomic_load_n(&r->n, __ATOMIC_RELAXED);
+    unsigned n = total < 32 ? total : 32, k = n < max ? n : max;
+    for (unsigned i = 0; i < k; i++) out[i] = r->pc[(total - k + i) & 31];
+    return k;
+}
 
 #if defined(_MSC_VER)
 #define SPU_DRAIN_COLD __declspec(noinline)
