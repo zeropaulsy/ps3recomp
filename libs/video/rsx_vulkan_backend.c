@@ -96,6 +96,7 @@
     X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkResetDescriptorPool) \
     X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) \
     X(vkCreateGraphicsPipelines) X(vkDestroyPipeline) \
+    X(vkCreatePipelineCache) X(vkDestroyPipelineCache) X(vkGetPipelineCacheData) \
     X(vkCreateSampler) X(vkDestroySampler) \
     X(vkCmdPipelineBarrier) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) \
     X(vkCmdClearAttachments) \
@@ -293,6 +294,7 @@ typedef struct vk_state {
     u32              presented;
     const char*      dump_path;
     u32              dump_every;       /* write every nth presented frame */
+    VkPipelineCache  pcache;           /* every pipeline goes through it (vk_pcache_*) */
 } vk_state;
 
 static vk_state s_vk;
@@ -303,6 +305,99 @@ static vk_state s_vk;
          if (r_ != VK_SUCCESS) {                                           \
              VK_LOG("%s failed (VkResult %d)\n", (what), (int)r_);         \
              return -1; } } while (0)
+
+/* ---------------------------------------------------------------------------
+ * Pipeline cache
+ *
+ * PS3RECOMP_VK_PIPELINE_CACHE=<file>: every vkCreateGraphicsPipelines goes
+ * through one VkPipelineCache, loaded from the file at start and written
+ * back (to <file>.tmp, then renamed) at shutdown and after every
+ * VK_PCACHE_SAVE_EVERY new pipelines, since a run killed from outside never
+ * reaches the shutdown. The driver checks the header (vendor, device,
+ * pipelineCacheUUID) itself and ignores data from another driver or GPU, so
+ * a stale file only costs the time it would have saved. Unset: a cache that
+ * lives for the run only.
+ * -------------------------------------------------------------------------*/
+#define VK_PCACHE_SAVE_EVERY 64u
+static struct {
+    const char*     path;
+    pthread_mutex_t mu;        /* one writer of the file at a time */
+    u32             created;   /* pipelines made since the last save (atomic) */
+    int             mu_ok;
+} s_pc;
+
+static void vk_pcache_init(void)
+{
+    const char* e = getenv("PS3RECOMP_VK_PIPELINE_CACHE");
+    s_pc.path = (e && *e) ? e : NULL;
+    if (!s_pc.mu_ok) { pthread_mutex_init(&s_pc.mu, NULL); s_pc.mu_ok = 1; }
+    void* data = NULL;
+    size_t size = 0;
+    if (s_pc.path) {
+        FILE* f = fopen(s_pc.path, "rb");
+        if (f) {
+            if (fseek(f, 0, SEEK_END) == 0) {
+                const long n = ftell(f);
+                if (n > 0 && n < (1L << 30) && fseek(f, 0, SEEK_SET) == 0 && (data = malloc((size_t)n))) {
+                    if (fread(data, 1, (size_t)n, f) == (size_t)n) size = (size_t)n;
+                    else { free(data); data = NULL; }
+                }
+            }
+            fclose(f);
+        }
+    }
+    VkPipelineCacheCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+                                     .initialDataSize = size, .pInitialData = data };
+    if (pvkCreatePipelineCache(s_vk.device, &ci, NULL, &s_vk.pcache) != VK_SUCCESS) {
+        s_vk.pcache = VK_NULL_HANDLE;
+        if (size) {                                          /* a file the driver refuses */
+            ci.initialDataSize = 0; ci.pInitialData = NULL;
+            if (pvkCreatePipelineCache(s_vk.device, &ci, NULL, &s_vk.pcache) != VK_SUCCESS)
+                s_vk.pcache = VK_NULL_HANDLE;
+            size = 0;
+        }
+    }
+    free(data);
+    if (s_pc.path)
+        VK_LOG("pipeline cache %s: %zu bytes loaded%s\n", s_pc.path, size,
+               s_vk.pcache ? "" : " (no cache: vkCreatePipelineCache failed)");
+}
+
+static void vk_pcache_save(void)
+{
+    if (!s_pc.path || !s_vk.pcache || !s_pc.mu_ok) return;
+    pthread_mutex_lock(&s_pc.mu);
+    __atomic_store_n(&s_pc.created, 0u, __ATOMIC_RELAXED);
+    size_t size = 0;
+    void* data = NULL;
+    if (pvkGetPipelineCacheData(s_vk.device, s_vk.pcache, &size, NULL) == VK_SUCCESS && size &&
+        (data = malloc(size)) &&
+        pvkGetPipelineCacheData(s_vk.device, s_vk.pcache, &size, data) == VK_SUCCESS) {
+        char tmp[1024];
+        snprintf(tmp, sizeof tmp, "%s.tmp", s_pc.path);
+        FILE* f = fopen(tmp, "wb");
+        int ok = f && fwrite(data, 1, size, f) == size;
+        if (f) ok = (fclose(f) == 0) && ok;
+        if (!ok || rename(tmp, s_pc.path) != 0) remove(tmp);
+    }
+    free(data);
+    pthread_mutex_unlock(&s_pc.mu);
+}
+
+/* After a pipeline is made (any thread). */
+static void vk_pcache_created(void)
+{
+    if (s_pc.path && __atomic_add_fetch(&s_pc.created, 1u, __ATOMIC_RELAXED) >= VK_PCACHE_SAVE_EVERY)
+        vk_pcache_save();
+}
+
+static void vk_pcache_shutdown(void)
+{
+    if (!s_vk.pcache) return;
+    vk_pcache_save();
+    pvkDestroyPipelineCache(s_vk.device, s_vk.pcache, NULL);
+    s_vk.pcache = VK_NULL_HANDLE;
+}
 
 /* ---------------------------------------------------------------------------
  * Loading
@@ -1177,7 +1272,7 @@ static VkPipeline vk_get_pipeline(int ztest, int zwrite, u32 cmp)
         .pDynamicState = &dy, .layout = s_vk.pipe_layout, .renderPass = s_vk.render_pass,
         .subpass = 0 };
     VkPipeline p = VK_NULL_HANDLE;
-    VkResult r = pvkCreateGraphicsPipelines(s_vk.device, VK_NULL_HANDLE, 1, &gci, NULL, &p);
+    VkResult r = pvkCreateGraphicsPipelines(s_vk.device, s_vk.pcache, 1, &gci, NULL, &p);
     if (r != VK_SUCCESS) { VK_LOG("vkCreateGraphicsPipelines failed (%d)\n", (int)r); return VK_NULL_HANDLE; }
     s_vk.pipelines[slot] = p;
     return p;
@@ -1518,7 +1613,7 @@ static VkPipeline vk_guest_pipeline(int vs, int fs, int ztest, int zwrite, u32 c
         .pDynamicState = &dy, .layout = s_g.pipe_layout, .renderPass = s_vk.render_pass,
         .subpass = 0 };
     VkPipeline p = VK_NULL_HANDLE;
-    VkResult r = pvkCreateGraphicsPipelines(s_vk.device, VK_NULL_HANDLE, 1, &gci, NULL, &p);
+    VkResult r = pvkCreateGraphicsPipelines(s_vk.device, s_vk.pcache, 1, &gci, NULL, &p);
     if (r != VK_SUCCESS) {
         VK_LOG("guest pipeline: vkCreateGraphicsPipelines failed (%d)\n", (int)r);
         return VK_NULL_HANDLE;
@@ -3529,7 +3624,7 @@ static int vk_dac_init(void)
         .pVertexInputState = &vi, .pInputAssemblyState = &ia, .pViewportState = &vps,
         .pRasterizationState = &ras, .pMultisampleState = &ms, .pColorBlendState = &cb,
         .pDynamicState = &dy, .layout = s_dac.pl, .renderPass = s_dac.rp, .subpass = 0 };
-    if (pvkCreateGraphicsPipelines(s_vk.device, VK_NULL_HANDLE, 1, &gpi, NULL, &s_dac.pipe) != VK_SUCCESS)
+    if (pvkCreateGraphicsPipelines(s_vk.device, s_vk.pcache, 1, &gpi, NULL, &s_dac.pipe) != VK_SUCCESS)
         return -1;
     s_dac.failed = 0; s_dac.ready = 1;
     VK_LOG("engine: depth read as A8R8G8B8 converted on the GPU\n");
@@ -3742,7 +3837,17 @@ typedef struct vk_eng_pipe {
     VkFormat            rt_fmt;          /* picks the render pass it is built against */
     u32                 cube_mask;       /* TextureCube units: the split set layout */
     VkPipeline          variant[VK_ENG_TOPOLOGIES];
+    /* Built on the workers (vk_ea_*): 0 = built on the RSX thread as before. */
+    int                 async;
+    VkRenderPass        rp;              /* async: made at create, on the RSX thread */
+    VkPipelineLayout    layout;
+    int                 mod_state;       /* VK_EA_*: the shader modules (atomic) */
+    int                 vstate[VK_ENG_TOPOLOGIES];   /* VK_EA_*: each variant (atomic) */
+    u32                 inflight;        /* queued or running jobs, under s_ea.mu */
 } vk_eng_pipe;
+/* Async states. A variant goes NONE -> WANTED (a draw asked) -> BUILDING (one
+ * thread won the claim) -> READY / FAILED; modules PENDING -> READY / FAILED. */
+enum { VK_EA_NONE = 0, VK_EA_PENDING, VK_EA_WANTED, VK_EA_BUILDING, VK_EA_READY, VK_EA_FAILED };
 
 static vk_eng_pipe s_epipe[VK_ENG_MAX_PIPE];
 
@@ -3935,20 +4040,29 @@ static VkStencilOpState vk_gcm_stencil_face(u32 func, u32 fail, u32 zfail, u32 z
     return s;
 }
 
-static int vk_eng_translate(const char* hlsl, int stage, VkShaderModule* out)
+/* spv (VK_SPV_WORDS) and log are the caller's: the RSX thread passes s_g's,
+ * each async worker its own. note: count the time on the [hitch] line (the
+ * RSX thread's own work only). */
+static int vk_eng_translate_to(const char* hlsl, int stage, VkShaderModule* out,
+                               u32* spv, char* log, u32 log_size, int note)
 {
     u32 words = 0;
-    const unsigned long long hd0 = gcm_hitch_on() ? gcm_hitch_now_ns() : 0;
-    const int terr = rsx_hlsl_to_spirv(hlsl, stage, s_g.spv, VK_SPV_WORDS, &words, s_g.log, sizeof s_g.log);
+    const unsigned long long hd0 = (note && gcm_hitch_on()) ? gcm_hitch_now_ns() : 0;
+    const int terr = rsx_hlsl_to_spirv(hlsl, stage, spv, VK_SPV_WORDS, &words, log, log_size);
     if (hd0) gcm_hitch_note(0, gcm_hitch_now_ns() - hd0);
     if (terr || !words) {
         VK_LOG("engine: %s translation failed: %s\n",
-               stage == RSX_SHADER_STAGE_VERTEX ? "vertex" : "fragment", s_g.log);
+               stage == RSX_SHADER_STAGE_VERTEX ? "vertex" : "fragment", log);
         return -1;
     }
     VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-                                    .codeSize = (size_t)words * 4u, .pCode = s_g.spv };
+                                    .codeSize = (size_t)words * 4u, .pCode = spv };
     return pvkCreateShaderModule(s_vk.device, &ci, NULL, out) == VK_SUCCESS ? 0 : -1;
+}
+
+static int vk_eng_translate(const char* hlsl, int stage, VkShaderModule* out)
+{
+    return vk_eng_translate_to(hlsl, stage, out, s_g.spv, s_g.log, (u32)sizeof s_g.log, 1);
 }
 
 /* A pixel program with a cube unit declares all sixteen units one by one
@@ -4007,6 +4121,11 @@ static u32 vk_eng_cube_units(const char* ps_hlsl)
     return mask;
 }
 
+static int  vk_ea_start(void);
+static int  vk_ea_push(u32 slot, int kind, u32 topo, char* vs, char* ps);
+static void vk_ea_forget(u32 slot);
+static void vk_ea_stop(void);
+
 static u32 vk_eng_pipeline_create(void* user, const char* vs_hlsl, const char* ps_hlsl,
                                   const rsx_be_render_state* rs, const rsx_vertex_layout_plan* layout,
                                   u32 vertex_stride, rsx_be_format rt_fmt, u32 rt_count)
@@ -4033,6 +4152,28 @@ static u32 vk_eng_pipeline_create(void* user, const char* vs_hlsl, const char* p
     }
     vk_eng_pipe* P = &s_epipe[slot];
     memset(P, 0, sizeof *P);
+    if (vk_ea_start()) {
+        P->rs = *rs;
+        P->nslots = layout->count;
+        P->stride = vertex_stride;
+        P->rt_count = rt_count;
+        P->rt_fmt = cf;
+        P->cube_mask = vk_eng_cube_units(ps_hlsl);
+        P->rp = vk_eng_render_pass(cf, rt_count);
+        P->layout = P->cube_mask ? vk_eng_split_layout() : s_g.pipe_layout;
+        P->async = 1;
+        P->used = 1;
+        P->mod_state = VK_EA_PENDING;
+        char* vs = strdup(vs_hlsl);
+        char* ps = strdup(ps_hlsl);
+        if (!P->rp || !P->layout || P->nslots > VK_GUEST_ATTRS || !vs || !ps) {
+            free(vs); free(ps);
+            P->mod_state = VK_EA_FAILED;              /* drawn like a failed variant: never */
+        } else if (vk_ea_push(slot, 0, 0, vs, ps)) {
+            P->mod_state = VK_EA_FAILED;
+        }
+        return slot + 1u;
+    }
     if (vk_eng_translate(vs_hlsl, RSX_SHADER_STAGE_VERTEX, &P->vs)) return 0;
     if (vk_eng_translate(ps_hlsl, RSX_SHADER_STAGE_FRAGMENT, &P->fs)) {
         pvkDestroyShaderModule(s_vk.device, P->vs, NULL); memset(P, 0, sizeof *P); return 0;
@@ -4053,6 +4194,7 @@ static void vk_eng_pipeline_release(void* user, u32 pipeline)
     if (vk_eb_busy()) vk_eng_flush();
     if (!pipeline || pipeline > VK_ENG_MAX_PIPE || !s_epipe[pipeline - 1].used) return;
     vk_eng_pipe* P = &s_epipe[pipeline - 1];
+    if (P->async) vk_ea_forget(pipeline - 1);
     for (u32 t = 0; t < VK_ENG_TOPOLOGIES; t++)
         if (P->variant[t]) pvkDestroyPipeline(s_vk.device, P->variant[t], NULL);
     if (P->vs) pvkDestroyShaderModule(s_vk.device, P->vs, NULL);
@@ -4061,17 +4203,16 @@ static void vk_eng_pipeline_release(void* user, u32 pipeline)
     if (s_e2.pipeline == pipeline) s_e2.pipeline = 0;
 }
 
-static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx)
+/* Builds one variant from P's fixed fields; touches no shared state but the
+ * pipeline cache, so the async workers call it too. */
+static VkPipeline vk_eng_variant_build(const vk_eng_pipe* P, u32 topo_idx, VkRenderPass rp,
+                                       VkPipelineLayout layout)
 {
     static const VkPrimitiveTopology topo[VK_ENG_TOPOLOGIES] = {
         VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
         VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
         VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP };
-    if (P->variant[topo_idx]) return P->variant[topo_idx];
-    VkRenderPass rp = vk_eng_render_pass(P->rt_fmt, P->rt_count);
-    if (!rp || P->nslots > VK_GUEST_ATTRS) return VK_NULL_HANDLE;
-    const VkPipelineLayout layout = P->cube_mask ? vk_eng_split_layout() : s_g.pipe_layout;
-    if (!layout) return VK_NULL_HANDLE;
+    if (!rp || !layout || P->nslots > VK_GUEST_ATTRS) return VK_NULL_HANDLE;
     const rsx_be_render_state* rs = &P->rs;
 
     VkPipelineShaderStageCreateInfo st[2] = {
@@ -4198,14 +4339,238 @@ static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx)
         .pViewportState = &vps, .pRasterizationState = &ras, .pMultisampleState = &ms,
         .pDepthStencilState = &ds, .pColorBlendState = &cb, .pDynamicState = &dy,
         .layout = layout, .renderPass = rp, .subpass = 0 };
-    const unsigned long long hd0 = gcm_hitch_on() ? gcm_hitch_now_ns() : 0;
-    const VkResult pr = pvkCreateGraphicsPipelines(s_vk.device, VK_NULL_HANDLE, 1, &gci, NULL, &P->variant[topo_idx]);
-    if (hd0) gcm_hitch_note(1, gcm_hitch_now_ns() - hd0);
-    if (pr != VK_SUCCESS) {
+    VkPipeline out = VK_NULL_HANDLE;
+    if (pvkCreateGraphicsPipelines(s_vk.device, s_vk.pcache, 1, &gci, NULL, &out) != VK_SUCCESS) {
         VK_LOG("engine: vkCreateGraphicsPipelines failed\n");
-        P->variant[topo_idx] = VK_NULL_HANDLE;
+        return VK_NULL_HANDLE;
     }
+    vk_pcache_created();
+    return out;
+}
+
+static VkPipeline vk_ea_variant(vk_eng_pipe* P, u32 topo_idx);
+
+static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx)
+{
+    if (P->async) return vk_ea_variant(P, topo_idx);
+    if (P->variant[topo_idx]) return P->variant[topo_idx];
+    VkRenderPass rp = vk_eng_render_pass(P->rt_fmt, P->rt_count);
+    if (!rp || P->nslots > VK_GUEST_ATTRS) return VK_NULL_HANDLE;
+    const VkPipelineLayout layout = P->cube_mask ? vk_eng_split_layout() : s_g.pipe_layout;
+    if (!layout) return VK_NULL_HANDLE;
+    const unsigned long long hd0 = gcm_hitch_on() ? gcm_hitch_now_ns() : 0;
+    P->variant[topo_idx] = vk_eng_variant_build(P, topo_idx, rp, layout);
+    if (hd0) gcm_hitch_note(1, gcm_hitch_now_ns() - hd0);
     return P->variant[topo_idx];
+}
+
+/* ---- async engine pipelines ----------------------------------------------
+ * PS3RECOMP_VK_ASYNC_PIPE=<n> (default 2, max 8; 0 = off, everything on the RSX
+ * thread as before): a new engine pipeline's two translations and each of
+ * its variants' vkCreateGraphicsPipelines run on n worker threads. On the RSX
+ * thread a new effect stalled the frame 20-1300 ms (LittleBigPlanet 2 on new
+ * levels: ~17 ms per pipeline, ~5 ms per new shader). Until its pipeline is
+ * ready a draw is skipped, as a failed pipeline's draws always were: a new
+ * object can be missing for a frame or a few the first time it appears, and
+ * a draw that happens only once (into a texture kept for later) stays
+ * missing. PS3RECOMP_VK_ASYNC_STATS=1: a line every 10 s with jobs done,
+ * draws skipped and worker time. */
+#define VK_EA_MAX_WORKERS 8
+typedef struct vk_ea_job {
+    struct vk_ea_job* next;
+    u32               slot;
+    int               kind;          /* 0 modules (then every WANTED variant), 1 one variant */
+    u32               topo;
+    char             *vs, *ps;       /* kind 0: owned copies of the HLSL */
+} vk_ea_job;
+static struct {
+    int             inited, n, stop;
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;              /* queued work, or stop */
+    pthread_cond_t  done;            /* a job finished (vk_eng_pipe.inflight) */
+    vk_ea_job      *head, *tail;
+    pthread_t       th[VK_EA_MAX_WORKERS];
+    u64             skipped, jobs, busy_ns, last_ns;   /* atomic */
+} s_ea;
+
+static u64 vk_ea_now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (u64)ts.tv_sec * 1000000000ull + (u64)ts.tv_nsec;
+}
+
+static void vk_ea_stats(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("PS3RECOMP_VK_ASYNC_STATS"); on = (e && *e && *e != '0'); }
+    if (!on) return;
+    const u64 now = vk_ea_now_ns();
+    u64 last = __atomic_load_n(&s_ea.last_ns, __ATOMIC_RELAXED);
+    if (!last) { __atomic_compare_exchange_n(&s_ea.last_ns, &last, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED); return; }
+    if (now - last < 10000000000ull ||
+        !__atomic_compare_exchange_n(&s_ea.last_ns, &last, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        return;
+    const u64 j = __atomic_exchange_n(&s_ea.jobs, 0, __ATOMIC_RELAXED);
+    const u64 k = __atomic_exchange_n(&s_ea.skipped, 0, __ATOMIC_RELAXED);
+    const u64 b = __atomic_exchange_n(&s_ea.busy_ns, 0, __ATOMIC_RELAXED);
+    fprintf(stderr, "[vk-async] 10 s: %llu jobs, %llu draws skipped waiting, workers busy %.1f ms\n",
+            (unsigned long long)j, (unsigned long long)k, b / 1e6);
+}
+
+static void vk_ea_build_variant(vk_eng_pipe* P, u32 t)
+{
+    const VkPipeline p = vk_eng_variant_build(P, t, P->rp, P->layout);
+    P->variant[t] = p;
+    __atomic_store_n(&P->vstate[t], p ? VK_EA_READY : VK_EA_FAILED, __ATOMIC_RELEASE);
+}
+
+static void vk_ea_run(vk_ea_job* j, u32* spv, char* log, u32 log_size)
+{
+    vk_eng_pipe* P = &s_epipe[j->slot];
+    if (j->kind == 1) {
+        if (spv) vk_ea_build_variant(P, j->topo);
+        else __atomic_store_n(&P->vstate[j->topo], VK_EA_FAILED, __ATOMIC_RELEASE);
+        return;
+    }
+    const int ok = spv &&
+        !vk_eng_translate_to(j->vs, RSX_SHADER_STAGE_VERTEX, &P->vs, spv, log, log_size, 0) &&
+        !vk_eng_translate_to(j->ps, RSX_SHADER_STAGE_FRAGMENT, &P->fs, spv, log, log_size, 0);
+    /* Seq-cst against vk_ea_variant: either it sees READY and claims the
+     * variant itself, or this loop sees its WANTED; the CAS picks one. */
+    __atomic_store_n(&P->mod_state, ok ? VK_EA_READY : VK_EA_FAILED, __ATOMIC_SEQ_CST);
+    if (!ok) return;
+    for (u32 t = 0; t < VK_ENG_TOPOLOGIES; t++) {
+        int w = VK_EA_WANTED;
+        if (__atomic_compare_exchange_n(&P->vstate[t], &w, VK_EA_BUILDING, 0,
+                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+            vk_ea_build_variant(P, t);
+    }
+}
+
+static void* vk_ea_main(void* arg)
+{
+    (void)arg;
+    u32* spv = (u32*)malloc(VK_SPV_WORDS * sizeof(u32));
+    char log[4096];
+    pthread_mutex_lock(&s_ea.mu);
+    for (;;) {
+        while (!s_ea.head && !s_ea.stop) pthread_cond_wait(&s_ea.cv, &s_ea.mu);
+        vk_ea_job* j = s_ea.head;
+        if (!j) break;                                   /* stop, and nothing left */
+        s_ea.head = j->next;
+        if (!s_ea.head) s_ea.tail = NULL;
+        pthread_mutex_unlock(&s_ea.mu);
+        const u64 t0 = vk_ea_now_ns();
+        vk_ea_run(j, spv, log, (u32)sizeof log);
+        __atomic_add_fetch(&s_ea.busy_ns, vk_ea_now_ns() - t0, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&s_ea.jobs, 1, __ATOMIC_RELAXED);
+        const u32 slot = j->slot;
+        free(j->vs); free(j->ps); free(j);
+        vk_ea_stats();
+        pthread_mutex_lock(&s_ea.mu);
+        s_epipe[slot].inflight--;
+        pthread_cond_broadcast(&s_ea.done);
+    }
+    pthread_mutex_unlock(&s_ea.mu);
+    free(spv);
+    return NULL;
+}
+
+/* RSX thread: 1 when the workers are running (started on first use). */
+static int vk_ea_start(void)
+{
+    if (s_ea.inited) return s_ea.n > 0;
+    s_ea.inited = 1;
+    const char* e = getenv("PS3RECOMP_VK_ASYNC_PIPE");
+    int want = (e && *e) ? atoi(e) : 2;
+    if (want < 0) want = 0;
+    if (want > VK_EA_MAX_WORKERS) want = VK_EA_MAX_WORKERS;
+    pthread_mutex_init(&s_ea.mu, NULL);
+    pthread_cond_init(&s_ea.cv, NULL);
+    pthread_cond_init(&s_ea.done, NULL);
+    s_ea.stop = 0;
+    for (int i = 0; i < want; i++) {
+        if (pthread_create(&s_ea.th[s_ea.n], NULL, vk_ea_main, NULL) != 0) break;
+        s_ea.n++;
+    }
+    VK_LOG("engine: %d async pipeline worker(s)%s\n", s_ea.n,
+           s_ea.n ? "" : ": pipelines are built on the RSX thread (PS3RECOMP_VK_ASYNC_PIPE)");
+    return s_ea.n > 0;
+}
+
+/* RSX thread. 0 queued; -1 not (out of memory): the caller marks it failed. */
+static int vk_ea_push(u32 slot, int kind, u32 topo, char* vs, char* ps)
+{
+    vk_ea_job* j = (vk_ea_job*)calloc(1, sizeof *j);
+    if (!j) { free(vs); free(ps); return -1; }
+    j->slot = slot; j->kind = kind; j->topo = topo; j->vs = vs; j->ps = ps;
+    pthread_mutex_lock(&s_ea.mu);
+    if (s_ea.tail) s_ea.tail->next = j; else s_ea.head = j;
+    s_ea.tail = j;
+    s_epipe[slot].inflight++;
+    pthread_cond_signal(&s_ea.cv);
+    pthread_mutex_unlock(&s_ea.mu);
+    return 0;
+}
+
+/* RSX thread, from vk_eng_variant: the variant once a worker has built it,
+ * VK_NULL_HANDLE (the draw is skipped) until then. */
+static VkPipeline vk_ea_variant(vk_eng_pipe* P, u32 t)
+{
+    int v = __atomic_load_n(&P->vstate[t], __ATOMIC_ACQUIRE);
+    if (v == VK_EA_READY) return P->variant[t];
+    if (v == VK_EA_NONE) {
+        int z = VK_EA_NONE;
+        v = __atomic_compare_exchange_n(&P->vstate[t], &z, VK_EA_WANTED, 0,
+                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? VK_EA_WANTED : z;
+    }
+    if (v == VK_EA_WANTED && __atomic_load_n(&P->mod_state, __ATOMIC_SEQ_CST) == VK_EA_READY) {
+        int w = VK_EA_WANTED;
+        if (__atomic_compare_exchange_n(&P->vstate[t], &w, VK_EA_BUILDING, 0,
+                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) &&
+            vk_ea_push((u32)(P - s_epipe), 1, t, NULL, NULL))
+            __atomic_store_n(&P->vstate[t], VK_EA_FAILED, __ATOMIC_RELEASE);
+    }
+    if (__atomic_load_n(&P->vstate[t], __ATOMIC_ACQUIRE) == VK_EA_READY) return P->variant[t];
+    if (__atomic_load_n(&P->mod_state, __ATOMIC_RELAXED) != VK_EA_FAILED &&
+        __atomic_load_n(&P->vstate[t], __ATOMIC_RELAXED) != VK_EA_FAILED)
+        __atomic_add_fetch(&s_ea.skipped, 1, __ATOMIC_RELAXED);
+    vk_ea_stats();
+    return VK_NULL_HANDLE;
+}
+
+/* RSX thread, before a slot's objects are destroyed: drop its queued jobs and
+ * wait for a running one. */
+static void vk_ea_forget(u32 slot)
+{
+    if (!s_ea.inited || !s_ea.n) return;
+    pthread_mutex_lock(&s_ea.mu);
+    for (vk_ea_job** pp = &s_ea.head; *pp; ) {
+        vk_ea_job* j = *pp;
+        if (j->slot != slot) { pp = &j->next; continue; }
+        *pp = j->next;
+        free(j->vs); free(j->ps); free(j);
+        s_epipe[slot].inflight--;
+    }
+    s_ea.tail = NULL;
+    for (vk_ea_job* j = s_ea.head; j; j = j->next) s_ea.tail = j;
+    while (s_epipe[slot].inflight) pthread_cond_wait(&s_ea.done, &s_ea.mu);
+    pthread_mutex_unlock(&s_ea.mu);
+}
+
+static void vk_ea_stop(void)
+{
+    if (!s_ea.inited) return;
+    pthread_mutex_lock(&s_ea.mu);
+    s_ea.stop = 1;
+    pthread_cond_broadcast(&s_ea.cv);
+    pthread_mutex_unlock(&s_ea.mu);
+    for (int i = 0; i < s_ea.n; i++) pthread_join(s_ea.th[i], NULL);
+    pthread_cond_destroy(&s_ea.done);
+    pthread_cond_destroy(&s_ea.cv);
+    pthread_mutex_destroy(&s_ea.mu);
+    memset(&s_ea, 0, sizeof s_ea);
 }
 
 static void vk_eng_bind_pipeline(void* user, u32 pipeline) { (void)user; s_e2.pipeline = pipeline; }
@@ -4213,6 +4578,7 @@ static void vk_eng_bind_pipeline(void* user, u32 pipeline) { (void)user; s_e2.pi
 static void vk_eng2_shutdown(void* user)
 {
     for (u32 i = 1; i <= VK_ENG_MAX_PIPE; i++) vk_eng_pipeline_release(user, i);
+    vk_ea_stop();
     vk_eng_drop_framebuffers();
     for (u32 f = 0; f < VK_ENG_RT_FORMATS; f++)
         for (u32 n = 0; n <= RSX_BE_MAX_COLOR_TARGETS; n++)
@@ -5286,6 +5652,7 @@ static int vk_init_all(u32 width, u32 height, const char* title)
     if (s_vk.windowed && vk_load_wsi_device_functions())
         vk_window_drop("the driver has no swapchain functions");
     pvkGetDeviceQueue(s_vk.device, s_vk.queue_family, 0, &s_vk.queue);
+    vk_pcache_init();
 
     VkCommandPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
                                     .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
@@ -5419,6 +5786,7 @@ void rsx_vulkan_backend_shutdown(void)
         if (s_vk.present_fence) pvkDestroyFence(s_vk.device, s_vk.present_fence, NULL);
         if (s_vk.window_fence)  pvkDestroyFence(s_vk.device, s_vk.window_fence, NULL);
         if (s_vk.present_pool)  pvkDestroyCommandPool(s_vk.device, s_vk.present_pool, NULL);
+        vk_pcache_shutdown();
         pvkDestroyDevice(s_vk.device, NULL);
     }
     if (s_vk.instance && pvkDestroyInstance) pvkDestroyInstance(s_vk.instance, NULL);
