@@ -35,13 +35,22 @@ extern unsigned char* vm_base;
  * 0x032xxxxx sits after the GCM label (0x03000000) / control (0x03002000)
  * windows and below typical title mappings. */
 #define CAM_BUFFER_GUEST_EA  0x03200000u
-#define CAM_W 640
-#define CAM_H 480
+#define CAM_W_MAX 640
+#define CAM_H_MAX 480
+/* Frame size of the open device: what the app asked for in OpenEx (VGA until then). */
+static u32 s_w = CAM_W_MAX, s_h = CAM_H_MAX;
+#define CAM_W s_w
+#define CAM_H s_h
 
 /* SDK enum values (cell/camera.h): CellCameraType EYETOY2 = 2;
- * CellCameraFormat RAW8 = 2; CellCameraResolution VGA = 1. (This header's
- * legacy defines predate the SDK check -- use the SDK values.) */
+ * CellCameraFormat RAW8 = 2; CellCameraResolution VGA = 1, QVGA = 2, WGA = 3,
+ * SPECIFIED_WIDTH_HEIGHT = 4. (This header's legacy defines predate the SDK
+ * check -- use the SDK values.) */
 #define SDK_CAMERA_EYETOY2 2
+#define SDK_RES_VGA       1
+#define SDK_RES_QVGA      2
+#define SDK_RES_WGA       3
+#define SDK_RES_SPECIFIED 4
 
 static int s_initialized = 0;
 static int s_open        = 0;
@@ -85,7 +94,25 @@ s32 cellCameraOpenEx(s32 devNum, void* info)
     u32 ea = (u32)(uintptr_t)info;
     if (!ea) return (s32)CELL_CAMERA_ERROR_INVALID_ARGUMENT;
     if (!cam_present()) return (s32)CELL_CAMERA_ERROR_DEVICE_NOT_FOUND;
-    /* The app requested format/resolution; always serve RAW8 VGA frames. */
+    /* Serve RAW8 frames at the resolution the app asked for. The app sizes its
+     * own buffers from its request: LittleBigPlanet 2 converts every frame into a
+     * texture with an SPU job driven by the width/height returned here, so VGA
+     * served to a smaller request ran the job past the end of that texture, over
+     * the level's mesh index buffers (popit render bug, 2026-11-29). */
+    const u32 fmt = vm_read32(ea + 0), res = vm_read32(ea + 4), fps = vm_read32(ea + 8);
+    u32 w = CAM_W_MAX, h = CAM_H_MAX;
+    switch (res) {
+    case SDK_RES_QVGA: w = 320; h = 240; break;
+    case SDK_RES_WGA:  w = 640; h = 360; break;
+    case SDK_RES_SPECIFIED: {
+        const u32 rw = vm_read32(ea + 20), rh = vm_read32(ea + 24);
+        if (rw >= 128 && rh >= 128 && rw <= CAM_W_MAX && rh <= CAM_H_MAX) { w = rw; h = rh; }
+        break; }
+    default: break;
+    }
+    s_w = w; s_h = h;
+    printf("[cellCamera] OpenEx request: format %u resolution %u framerate %u -> %ux%u RAW8\n",
+           fmt, res, fps, w, h);
     vm_write32(ea + 12, CAM_BUFFER_GUEST_EA);       /* buffer   */
     vm_write32(ea + 16, CAM_W * CAM_H);             /* bytesize */
     vm_write32(ea + 20, CAM_W);                     /* width    */
@@ -111,7 +138,7 @@ s32 cellCameraOpen(s32 devNum, CellCameraInfo* info)
 s32 cellCameraGetBufferSize(s32 devNum, void* info)
 {
     (void)devNum; (void)info;
-    return CAM_W * CAM_H;   /* RAW8 VGA */
+    return CAM_W * CAM_H;   /* RAW8 at the open resolution */
 }
 
 s32 cellCameraClose(s32 devNum)
@@ -149,8 +176,8 @@ static void cam_fill_frame(void)
     u32 t = s_frame;
     int bx = (int)((t * 5u) % (CAM_W - 96));
     int by = (int)((t * 3u) % (CAM_H - 96));
-    for (int y = 0; y < CAM_H; y++) {
-        for (int x = 0; x < CAM_W; x++) {
+    for (int y = 0; y < (int)CAM_H; y++) {
+        for (int x = 0; x < (int)CAM_W; x++) {
             unsigned r = (unsigned)(x * 255 / CAM_W);
             unsigned g = (unsigned)(y * 255 / CAM_H);
             unsigned b = 255u - r;
