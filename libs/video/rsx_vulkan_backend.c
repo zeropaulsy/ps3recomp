@@ -5000,8 +5000,10 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
             voff = vk_eb_take(&vh, VK_EB_VB_BYTES, vbytes, stride);
             ioff = ibytes ? vk_eb_take(&ih, VK_EB_IB_BYTES, ibytes, 16u) : 0;
             /* Constants unchanged since this batch's last draw: its slices (s_ebc). */
-            const int vs_reuse = s_ebc.valid && !s_e2.vs_dirty && s_ebc.vsb == vsb;
-            const int ps_reuse = s_ebc.valid && !s_e2.ps_dirty && s_ebc.psb == psb;
+            static int s_reuse = -1;   /* VK_BIND_REUSE=0: fresh slices and set every draw */
+            if (s_reuse < 0) { const char* e = getenv("VK_BIND_REUSE"); s_reuse = !(e && *e == '0'); }
+            const int vs_reuse = s_reuse && s_ebc.valid && !s_e2.vs_dirty && s_ebc.vsb == vsb;
+            const int ps_reuse = s_reuse && s_ebc.valid && !s_e2.ps_dirty && s_ebc.psb == psb;
             const VkDeviceSize uvs = vs_reuse ? s_ebc.uvs : vk_eb_take(&uh, VK_EB_UB_BYTES, vsb, s_eb.ub_align);
             const VkDeviceSize ups = uvs == (VkDeviceSize)-1 ? uvs
                                    : ps_reuse ? s_ebc.ups : vk_eb_take(&uh, VK_EB_UB_BYTES, psb, s_eb.ub_align);

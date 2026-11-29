@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/stat.h>
 #include "ps3emu/log_first.h"
 
 /* Guest memory and the RSX offset resolvers, declared the way every backend
@@ -1162,8 +1163,61 @@ void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32
  * picture over the indices, and every mesh using them drew as long shards
  * fanning out of vertex 0 (pod planet and the levels). */
 #define ENG_XS_MAX 8u
-typedef struct { u32 loc, off, pitch, w, h, img, frame; } eng_xshadow;
+typedef struct { u32 loc, off, pitch, w, h, img, frame, sig; } eng_xshadow;
 static eng_xshadow s_xs[ENG_XS_MAX];
+/* Per held copy, a signature of each destination row as guest memory held it when the copy
+ * was made (sig = pool slot + 1, 0 = none). A late store skips every row whose bytes changed
+ * since: the PPU or an SPU wrote there after the copy, and on the console those writes land
+ * after it, so they must win. LittleBigPlanet 2 reuses its MLAA buffer as post-effect
+ * scratch: an SPU job writes a row table there every frame, and a store of the previous
+ * frame's picture over it sent the next job into an endless loop (in-play freeze,
+ * 2026-11-27); the pod showed stretched shards again the same way.
+ * RSX_ENGINE_XFER_SHADOW_GUARD=0 turns the check off. */
+#define ENG_XS_SIG_ROWS 2048u
+static u32 s_xs_sig[ENG_XS_MAX][ENG_XS_SIG_ROWS];
+static u8 s_xs_sig_used[ENG_XS_MAX];
+static int eng_xs_guard(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("RSX_ENGINE_XFER_SHADOW_GUARD"); on = !(e && *e == '0'); }
+    return on;
+}
+/* Guest bytes without the shadow's own sync (eng_guest_ptr would store the copy first). */
+static const u8* eng_xs_raw(u32 loc, u32 off, u32 len)
+{
+    if (!vm_base) return NULL;
+    const u32 ea = cellGcmResolveLocated(loc == RSX_LOCATION_LOCAL, off);
+    if (!ea || (ppu_vm_size && (u64)ea + len > ppu_vm_size)) return NULL;
+    return vm_base + ea;
+}
+static u32 eng_xs_row_sig(const u8* p, u32 bytes)
+{
+    u32 h = 2166136261u;
+    for (u32 o = 0; o + 4u <= bytes; o += 32u) {   /* a word from every 32 bytes */
+        u32 v; memcpy(&v, p + o, 4);
+        h = (h ^ v) * 16777619u;
+    }
+    return h;
+}
+static void eng_xs_sig_free(eng_xshadow* e)
+{
+    if (e->sig) s_xs_sig_used[e->sig - 1u] = 0;
+    e->sig = 0;
+}
+static void eng_xs_sig_take(eng_xshadow* e)
+{
+    e->sig = 0;
+    if (!eng_xs_guard() || e->h > ENG_XS_SIG_ROWS) return;
+    u32 k = 0;
+    while (k < ENG_XS_MAX && s_xs_sig_used[k]) k++;
+    if (k == ENG_XS_MAX) return;
+    for (u32 r = 0; r < e->h; r++) {
+        const u8* p = eng_xs_raw(e->loc, e->off + r * e->pitch, e->w * 4u);
+        s_xs_sig[k][r] = p ? eng_xs_row_sig(p, e->w * 4u) : 0u;
+    }
+    s_xs_sig_used[k] = 1;
+    e->sig = k + 1u;
+}
 /* Destinations of the latest copies out, with the frame of each: only a copy
  * that repeats one of the frame before is held on the GPU. */
 typedef struct { u32 loc, off, pitch, w, h, frame; } eng_xs_dest;
@@ -1215,12 +1269,17 @@ static int eng_xs_log(void)
 }
 
 /* Guest memory gets entry i's bytes; the entry goes. */
+/* LittleBigPlanet 2's stall dump records copies out and late stores in its event ring
+ * (project/lbp2_local.cpp; kinds 6 = store, 7 = copy out). Weak: other titles lack it. */
+extern void lbp2_ev_add(u32, u32, u32) __attribute__((weak));
 static void eng_xs_store(u32 i, const char* why)
 {
-    const eng_xshadow e = s_xs[i];
+    eng_xshadow e = s_xs[i];
     s_xs[i] = s_xs[--s_xs_n];
-    static unsigned long n_store;
-    if (++n_store <= 8 || eng_xs_log())
+    static unsigned long n_store, n_kept_rows;
+    static int s_all = -1;
+    if (s_all < 0) { const char* v = getenv("RSX_ENGINE_XFER_SHADOW_STORELOG"); s_all = v && *v && *v != '0'; }
+    if (++n_store <= 8 || s_all || eng_xs_log())
         fprintf(stderr, "[rsx engine] xfer shadow: %u:0x%08X %ux%u stored to guest memory (%s; %lu so far)\n",
                 e.loc, e.off, e.w, e.h, why, n_store);
     /* Its own buffer: this can run inside a caller's use of the coherence one
@@ -1232,13 +1291,24 @@ static void eng_xs_store(u32 i, const char* why)
     g.be->readback(g.be->user, e.img, 0, 0, e.w, e.h, rows, e.w * 4u);
     const int rgba = rsx_texture_argb_is_rgba();
     s_xs_busy = 1;
+    u32 kept = 0;
     for (u32 r = 0; r < e.h; r++) {
         u8* src = rows + (size_t)r * e.w * 4u;
         if (!rgba) eng_row_convert(src, src, e.w, 0, 1);
         u8* dst = (u8*)eng_guest_ptr(NULL, e.loc, e.off + r * e.pitch, e.w * 4u);
-        if (dst) memcpy(dst, src, (size_t)e.w * 4u);
+        if (!dst) continue;
+        if (e.sig && eng_xs_row_sig(dst, e.w * 4u) != s_xs_sig[e.sig - 1u][r]) { kept++; continue; }
+        memcpy(dst, src, (size_t)e.w * 4u);
     }
     s_xs_busy = 0;
+    eng_xs_sig_free(&e);
+    n_kept_rows += kept;
+    if (kept && (n_store <= 8 || s_all))
+        fprintf(stderr, "[rsx engine] xfer shadow: %u:0x%08X: %u of %u rows left alone (written since the copy; %lu so far)\n",
+                e.loc, e.off, kept, e.h, n_kept_rows);
+    if (lbp2_ev_add)
+        lbp2_ev_add(6, e.loc << 28 | (e.off & 0x0FFFFFFFu),
+                    (u32)(why[0] == 'n' ? 1 : why[0] == 'r' ? 2 : 3) << 28 | (e.w & 0x3FFFu) << 14 | (e.h & 0x3FFFu));
 }
 
 void rsx_draw_engine_xfer_sync(u32 location, u32 offset, u32 pitch, u32 row_bytes, u32 rows)
@@ -1252,13 +1322,34 @@ void rsx_draw_engine_xfer_sync(u32 location, u32 offset, u32 pitch, u32 row_byte
 
 /* At a present: a held copy that was not made again during this frame is
  * not a per-frame round trip any more, so the guest gets its bytes now. */
+/* LittleBigPlanet 2 (the only title that turns the shadow on) uses these copies for its MLAA
+ * round trip only: out and back within one frame, after which the bytes in main memory are dead
+ * and the game reuses the buffer as SPU post-effect scratch. A store this late lands on top of
+ * whatever the SPUs wrote there since, even when they wrote the same bytes again (a row table an
+ * SPU job rewrites every frame; a picture stored over it froze the game, 2026-11-27, and the pod
+ * showed stretched shards). So a copy not made again is dropped, not stored.
+ * RSX_ENGINE_XFER_SHADOW_LATE=store restores the store. */
 static void eng_xs_frame_end(void)
 {
-    for (u32 i = 0; i < s_xs_n; )
-        if (s_xs[i].frame != g.frames) eng_xs_store(i, "not copied again this frame");
-        else i++;
+    static int s_store = -1;
+    if (s_store < 0) { const char* e = getenv("RSX_ENGINE_XFER_SHADOW_LATE"); s_store = e && !strcmp(e, "store"); }
+    static unsigned long n_drop;
+    for (u32 i = 0; i < s_xs_n; ) {
+        if (s_xs[i].frame == g.frames) { i++; continue; }
+        if (s_store) { eng_xs_store(i, "not copied again this frame"); continue; }
+        eng_xshadow e = s_xs[i];
+        s_xs[i] = s_xs[--s_xs_n];
+        eng_xs_sig_free(&e);
+        if (++n_drop <= 4 || (n_drop & 1023u) == 0)
+            fprintf(stderr, "[rsx engine] xfer shadow: %u:0x%08X %ux%u dropped (not copied again this frame; %lu so far)\n",
+                    e.loc, e.off, e.w, e.h, n_drop);
+        if (lbp2_ev_add)
+            lbp2_ev_add(6, e.loc << 28 | (e.off & 0x0FFFFFFFu), 4u << 28 | (e.w & 0x3FFFu) << 14 | (e.h & 0x3FFFu));
+    }
 }
 
+static int rsx_draw_engine_xfer_out_inner(u32 sloc, u32 soff, u32 spitch, u32 dloc, u32 doff, u32 dpitch,
+                                          u32 w, u32 h, const eng_surface* s, u32 x, u32 y);
 int rsx_draw_engine_xfer_out(u32 sloc, u32 soff, u32 spitch,
                              u32 dloc, u32 doff, u32 dpitch, u32 w, u32 h)
 {
@@ -1272,6 +1363,19 @@ int rsx_draw_engine_xfer_out(u32 sloc, u32 soff, u32 spitch,
     if (x + w > s->w || y + h > s->h) return 0;
     const u32 len = (h - 1u) * dpitch + w * 4u;
     if (eng_tiled(dloc, doff, len)) return 0;
+    int held = 0;
+    if (lbp2_ev_add) {   /* recorded after the decision below: bit 31 = held on the GPU */
+        held = rsx_draw_engine_xfer_out_inner(sloc, soff, spitch, dloc, doff, dpitch, w, h, s, x, y);
+        lbp2_ev_add(7, dloc << 28 | (doff & 0x0FFFFFFFu), (u32)held << 31 | (w & 0x3FFFu) << 14 | (h & 0x3FFFu));
+        return held;
+    }
+    return rsx_draw_engine_xfer_out_inner(sloc, soff, spitch, dloc, doff, dpitch, w, h, s, x, y);
+}
+
+static int rsx_draw_engine_xfer_out_inner(u32 sloc, u32 soff, u32 spitch, u32 dloc, u32 doff, u32 dpitch,
+                                          u32 w, u32 h, const eng_surface* s, u32 x, u32 y)
+{
+    (void)sloc; (void)soff; (void)spitch;
     {   /* a repeat of a copy made the frame before (or earlier this frame)? */
         int repeat = 0;
         eng_xs_dest* d = NULL;
@@ -1300,7 +1404,7 @@ int rsx_draw_engine_xfer_out(u32 sloc, u32 soff, u32 spitch,
     for (u32 i = 0; i < s_xs_n; ) {
         eng_xshadow* e = &s_xs[i];
         if (e->loc == dloc && e->off == doff && e->pitch == dpitch && e->w == w && e->h == h) {
-            img = e->img; s_xs[i] = s_xs[--s_xs_n]; continue;
+            img = e->img; eng_xs_sig_free(e); s_xs[i] = s_xs[--s_xs_n]; continue;
         }
         if (eng_xs_overlaps(e, dloc, doff, dpitch, w * 4u, h)) { eng_xs_store(i, "overlapped by a new copy"); continue; }
         i++;
@@ -1320,7 +1424,8 @@ int rsx_draw_engine_xfer_out(u32 sloc, u32 soff, u32 spitch,
     }
     if (s_xs_n >= ENG_XS_MAX) return 0;
     g.be->color_target_copy(g.be->user, s->handle, x, y, img, 0, 0, w, h);
-    s_xs[s_xs_n++] = (eng_xshadow){ dloc, doff, dpitch, w, h, img, g.frames };
+    s_xs[s_xs_n] = (eng_xshadow){ dloc, doff, dpitch, w, h, img, g.frames, 0 };
+    eng_xs_sig_take(&s_xs[s_xs_n++]);   /* guest bytes before the copy lands */
     static int said;
     if (!said) { said = 1;
                  fprintf(stderr, "[rsx engine] RSX_ENGINE_XFER_SHADOW: first copy kept on the GPU "
@@ -2442,6 +2547,13 @@ static int eng_guest_programs(const u8** out_vp, u32* out_vp_instrs,
     const u8* vp_uc = NULL;
     u32 vp_instrs = 0;
     const u32 start = rsx_dsp_vp_start(&g.rsx);
+    /* Flow-control targets in the ucode are absolute VP slots; every later
+     * walk of this program (size, input analysis, decompile) makes them
+     * relative to where it starts. Without this a program with branches that
+     * the title loads past slot 0 jumps to the wrong instructions: LBP2's
+     * scene programs move up when the popit's are loaded, and the level
+     * geometry then vanishes or flies off in stretched shards. */
+    rsx_vp_set_branch_base(start < RSX_DSP_VP_INSTR ? start : 0);
     if (start < RSX_DSP_VP_INSTR) {
         vp_uc = (const u8*)(g.rsx.vp + start * 4);
         vp_instrs = rsx_vp_program_size_instrs(
@@ -4366,7 +4478,11 @@ static void sink_end_body(void* user, const rsx_dispatch* r)
         xf[5] = -((vp.translate[1] - Hv * 0.5f) / (Hv * 0.5f));
         xf[6] = vp.translate[2];
     }
-    /* Rebuilt only when a constant or the viewport transform changed. */
+    /* Rebuilt only when a constant or the viewport transform changed.
+     * VK_BIND_REUSE=0: every draw (with the backend's slice/set reuse off too). */
+    static int s_reuse = -1;
+    if (s_reuse < 0) { const char* e = getenv("VK_BIND_REUSE"); s_reuse = !(e && *e == '0'); }
+    if (!s_reuse) g.vp_cb_valid = 0;
     if (!g.vp_cb_valid || g.vp_cb_gen != g.rsx.constants_gen ||
         memcmp(g.vp_cb + RSX_DSP_NUM_CONSTANTS * 16u, xf, sizeof xf)) {
         memcpy(g.vp_cb, g.rsx.constants, RSX_DSP_NUM_CONSTANTS * 16u);
@@ -4530,6 +4646,36 @@ static void sink_end_body(void* user, const rsx_dispatch* r)
             struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
             vs_now = ts.tv_sec + ts.tv_nsec * 1e-9;
         }
+        /* RSX_ENGINE_VTXSTAT_TRIGGER=<path>: instead of a fixed window, log
+         * RSX_ENGINE_VTXSTAT_FRAMES frames (default 2) each time <path> gets a
+         * new mtime (checked once a second), so `touch` twice compares two
+         * moments of play (e.g. a menu closed, then open). */
+        static const char* vs_trig; static time_t vs_trig_checked, vs_trig_mtime;
+        static u32 vs_trig_until_frame, vs_trig_frames, vs_trig_n;
+        if (!vs_init && getenv("RSX_ENGINE_VTXSTAT_TRIGGER") && *getenv("RSX_ENGINE_VTXSTAT_TRIGGER")) {
+            vs_init = 2;
+            vs_trig = getenv("RSX_ENGINE_VTXSTAT_TRIGGER");
+            const char* nf = getenv("RSX_ENGINE_VTXSTAT_FRAMES");
+            vs_trig_frames = (nf && atoi(nf) > 0) ? (u32)atoi(nf) : 2u;
+            struct stat st;
+            if (stat(vs_trig, &st) == 0) vs_trig_mtime = st.st_mtime;
+            fprintf(stderr, "[vtxstat] armed on %s (%u frames per touch)\n", vs_trig, vs_trig_frames);
+        }
+        if (vs_init == 2) {
+            const time_t now = time(NULL);
+            if (now != vs_trig_checked) {
+                vs_trig_checked = now;
+                struct stat st;
+                if (stat(vs_trig, &st) == 0 && st.st_mtime != vs_trig_mtime) {
+                    vs_trig_mtime = st.st_mtime;
+                    vs_trig_until_frame = g.frames + vs_trig_frames;
+                    fprintf(stderr, "[vtxstat] trigger %u: frames %u..%u\n", ++vs_trig_n, g.frames, vs_trig_until_frame - 1);
+                }
+            }
+            vs_t0 = 0;
+            if (g.frames < vs_trig_until_frame) { vs_from = 0; vs_until = 1e300; }
+            else { vs_from = 1e300; vs_until = 0; }
+        }
         if (!vs_init) {
             vs_init = -1;
             const char* e = getenv("RSX_ENGINE_VTXSTAT");
@@ -4579,10 +4725,31 @@ static void sink_end_body(void* user, const rsx_dispatch* r)
             const u32 ia_off = rsx_dsp_reg(&g.rsx, 0x181Cu);
             const u32 ia_fmt = rsx_dsp_reg(&g.rsx, 0x1820u);
             fprintf(stderr, "[vtxstat] f%u fp %016llx pipe %u prim %u verts %u src %u idx %u arr %u "
-                    "a0 fmt 0x%08X off 0x%08X ia 0x%08X/%X zero %u bad %u box %g..%g %g..%g %g..%g attrs 0x%04X cuts %u\n",
+                    "a0 fmt 0x%08X off 0x%08X ia 0x%08X/%X zero %u bad %u box %g..%g %g..%g %g..%g attrs 0x%04X cuts %u"
+                    " restart %u/0x%08X\n",
                     g.frames, (unsigned long long)fp_hash, pipeline, prim, dc.n_verts,
                     dc.n_source_refs, dc.n_idx, dc.n_arr, fmt, off, ia_off, ia_fmt, zero, bad,
-                    mn[0], mx[0], mn[1], mx[1], mn[2], mx[2], rsx_dsp_reg(&g.rsx, 0x1FF0u), dc.n_cuts);
+                    mn[0], mx[0], mn[1], mx[1], mn[2], mx[2], rsx_dsp_reg(&g.rsx, 0x1FF0u), dc.n_cuts,
+                    rsx_dsp_reg(&g.rsx, 0x1DACu), rsx_dsp_reg(&g.rsx, 0x1DB0u));
+            /* The first index words as the guest memory holds them now, and
+             * where they live: tells rewritten index data from a lost
+             * restart setting. */
+            if (dc.n_idx) {
+                rsx_dsp_index_array ia0;
+                rsx_dsp_get_index_array(&g.rsx, &ia0);
+                const u32 esz0 = ia0.is_u32 ? 4u : 2u;
+                const u32 loc0 = ia0.location ? RSX_LOCATION_MAIN : RSX_LOCATION_LOCAL;
+                const u32 n0 = dc.idx[0].count < 12u ? dc.idx[0].count : 12u;
+                const u8* p0 = n0 ? eng_fetch_ptr(NULL, loc0, ia0.offset + dc.idx[0].first * esz0, n0 * esz0) : NULL;
+                if (p0) {
+                    fprintf(stderr, "[vtxstat]   idx first %u count %u guest 0x%08llX:", dc.idx[0].first, dc.idx[0].count,
+                            (unsigned long long)(p0 - vm_base));
+                    for (u32 i = 0; i < n0; i++)
+                        fprintf(stderr, " %X", esz0 == 4 ? ((u32)p0[i*4] << 24 | (u32)p0[i*4+1] << 16 | (u32)p0[i*4+2] << 8 | p0[i*4+3])
+                                                         : ((u32)p0[i*2] << 8 | p0[i*2+1]));
+                    fprintf(stderr, "\n");
+                }
+            }
             /* A draw whose indices name almost no distinct vertex: look at the
              * index bytes now and again 30 ms later (written late = a race). */
             if (dc.n_idx && dc.n_source_refs >= 64 && dc.n_verts * 8u < dc.n_source_refs) {
@@ -5168,6 +5335,7 @@ void rsx_draw_engine_shutdown(void)
     const rsx_draw_backend* be = g.be;
     memset(&g, 0, sizeof g);
     s_xs_n = 0; s_xs_nimg = 0;
+    memset(s_xs_sig_used, 0, sizeof s_xs_sig_used);
     g.be = be;
 }
 
