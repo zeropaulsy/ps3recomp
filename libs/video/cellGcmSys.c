@@ -1766,6 +1766,8 @@ static void nv3089_blit(void)
                          srow + (u32)(su >> 20) * 4, 4);
               }
           } }
+        if (rsx_draw_engine_enabled())
+            rsx_draw_engine_texture_bytes_wrote(RSX_LOCATION_LOCAL, s_nv309e.offset, out_w * out_h * 4u);
         { static int _n = 0; static int cap = -1;
           if (cap < 0) { const char* e = getenv("NV3089_DBG"); cap = e ? atoi(e) : 0; }
           if (cap && _n < cap) { _n++;
@@ -1924,6 +1926,14 @@ static void nv3089_blit(void)
         const u32 x1 = (out_x + out_w < cx1) ? out_x + out_w : cx1;
         const u32 y1 = (out_y + out_h < cy1) ? out_y + out_h : cy1;
         nv3089_engine_wrote(dst_pitch, x0, y0, x1, y1);
+    }
+    if (rsx_draw_engine_enabled()) {
+        const u32 y0 = out_y > cy0 ? out_y : cy0;
+        const u64 y1 = ((u64)out_y + out_h < cy1) ? (u64)out_y + out_h : cy1;
+        if (y1 > y0)
+            rsx_draw_engine_texture_bytes_wrote(dst_local ? RSX_LOCATION_LOCAL : RSX_LOCATION_MAIN,
+                                                s_gcm2d.dst_offset + y0 * dst_pitch,
+                                                (u32)((y1 - y0 - 1u) * dst_pitch + (out_x + out_w) * bpp));
     }
     { static int _n = 0; static int cap = -1;
       if (cap < 0) { const char* e = getenv("NV3089_DBG"); cap = e ? atoi(e) : 0; }

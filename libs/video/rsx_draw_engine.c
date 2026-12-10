@@ -923,6 +923,94 @@ static void eng_watch_targets(const rsx_dsp_surface* sf)
             key[6] & 0xFFFFu, key[6] >> 16, key[7] & 0xFFFFu, key[7] >> 16);
 }
 
+/* RSX_ENGINE_ATLAS_LOG=<first frame>: with RSX_ENGINE_WATCH naming an atlas
+ * (LittleBigPlanet 2's sticker atlas: local 0x00710000, 2048x2048, 128 px
+ * tiles), one line per flip: clears and draws into the atlas (with the tiles
+ * the scissor names), draws that sample it, and the page table those draws
+ * sample on unit 8 (offset, texels changed since the previous frame, changes
+ * between sampling draws of one frame, and atlas writes after the first
+ * sampling draw). */
+static struct {
+    int on; u32 from;
+    u32 clr, drw, smp, after, ntile;
+    u16 tiles[64]; char tkind[64];
+    u32 pt_off, pt_bytes, pt_changed, pt_midchg;
+    u8* pt_prev; u8* pt_first;
+    int cur; char dl[640]; u32 dlo;
+} s_atl;
+static int eng_atlas_on(void)
+{
+    if (!s_atl.on) {
+        const char* e = getenv("RSX_ENGINE_ATLAS_LOG");
+        s_atl.on = (e && *e) ? 1 : -1;
+        if (e && *e) s_atl.from = (u32)strtoul(e, NULL, 10);
+    }
+    return s_atl.on > 0 && g.frames >= s_atl.from;
+}
+static void eng_atlas_target(int is_clear)
+{
+    u32 lo, hi;
+    if (!eng_atlas_on() || !eng_watch_range(&lo, &hi)) return;
+    rsx_dsp_surface sf;
+    rsx_dsp_get_surface(&g.rsx, &sf);
+    if (sf.color_location[0] != RSX_LOCATION_LOCAL || sf.color_offset[0] != lo) return;
+    const u32 sh = rsx_dsp_reg(&g.rsx, 0x08C0), sv = rsx_dsp_reg(&g.rsx, 0x08C4);
+    const u32 tile = ((sv & 0xFFFFu) / 128u) * 16u + (sh & 0xFFFFu) / 128u;
+    if (is_clear) s_atl.clr++; else s_atl.drw++;
+    if (s_atl.smp) s_atl.after++;
+    if (s_atl.ntile < 64 && (!s_atl.ntile || s_atl.tiles[s_atl.ntile - 1] != tile ||
+                             s_atl.tkind[s_atl.ntile - 1] != (is_clear ? 'C' : 'D'))) {
+        s_atl.tiles[s_atl.ntile] = (u16)tile;
+        s_atl.tkind[s_atl.ntile++] = is_clear ? 'C' : 'D';
+    }
+}
+static void eng_atlas_sample(void)
+{
+    if (!eng_atlas_on()) return;
+    s_atl.cur = 1;
+    rsx_dsp_texture pt;
+    rsx_dsp_get_texture(&g.rsx, 8, &pt);
+    const u32 bytes = pt.width * pt.height * 4u;
+    const u8* p = (pt.enabled && bytes && bytes <= (1u << 20))
+        ? eng_guest_ptr(NULL, pt.location, pt.offset, bytes) : NULL;
+    if (!s_atl.smp++) {
+        s_atl.pt_off = pt.location << 28 | pt.offset;
+        if (!p) return;
+        if (s_atl.pt_bytes != bytes) {
+            free(s_atl.pt_prev); free(s_atl.pt_first);
+            s_atl.pt_prev = (u8*)calloc(1, bytes); s_atl.pt_first = (u8*)calloc(1, bytes);
+            s_atl.pt_bytes = bytes;
+        }
+        if (!s_atl.pt_prev || !s_atl.pt_first) return;
+        memcpy(s_atl.pt_first, p, bytes);
+        u32 n = 0;
+        for (u32 i = 0; i < bytes; i += 4) n += memcmp(p + i, s_atl.pt_prev + i, 4) != 0;
+        s_atl.pt_changed = n;
+        memcpy(s_atl.pt_prev, p, bytes);
+    } else if (p && s_atl.pt_first && bytes == s_atl.pt_bytes &&
+               (pt.location << 28 | pt.offset) == s_atl.pt_off &&
+               memcmp(p, s_atl.pt_first, bytes)) {
+        s_atl.pt_midchg++;
+        memcpy(s_atl.pt_first, p, bytes);
+    }
+}
+static void eng_atlas_flip(void)
+{
+    if (!eng_atlas_on()) return;
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    char tl[64 * 6 + 1]; size_t o = 0;
+    for (u32 i = 0; i < s_atl.ntile && o + 7 < sizeof tl; i++)
+        o += (size_t)snprintf(tl + o, sizeof tl - o, "%c%u ", s_atl.tkind[i], s_atl.tiles[i]);
+    tl[o] = 0;
+    fprintf(stderr, "[atlas] f %u t %.3f clr %u drw %u smp %u after1st %u pt 0x%08X chg %u midchg %u | %s\n",
+            g.frames, (double)ts.tv_sec + ts.tv_nsec * 1e-9, s_atl.clr, s_atl.drw, s_atl.smp,
+            s_atl.after, s_atl.pt_off, s_atl.pt_changed, s_atl.pt_midchg, tl);
+    if (s_atl.dlo) fprintf(stderr, "[atlas]   draws: %s\n", s_atl.dl);
+    s_atl.clr = s_atl.drw = s_atl.smp = s_atl.after = s_atl.ntile = 0;
+    s_atl.pt_changed = s_atl.pt_midchg = 0;
+    s_atl.dlo = 0; s_atl.dl[0] = 0;
+}
+
 static u32 eng_current_target_set(u32 slots[RSX_BE_MAX_COLOR_TARGETS])
 {
     rsx_dsp_surface sf;
@@ -2119,6 +2207,34 @@ static void eng_textures_touch(u32 location, u32 offset, u32 bytes)
             e->last_full_frame = g.frames - ENG_TEXHASH_FULL_EVERY;   /* hash it all */
             e->rewritten = 1;
         }
+    }
+}
+
+/* The RSX itself (a 2D transfer, NV3089 / NV309E) wrote guest bytes
+ * [offset, offset + bytes): every cached texture overlapping them is hashed in
+ * full at its next use, even later in this same frame, and uploaded if its
+ * bytes really changed. Without it a big texture only gets the sparse check
+ * (64 bytes of every 2 KB) once a frame and the full hash every
+ * ENG_TEXHASH_FULL_EVERY frames: LittleBigPlanet 2's sticker page table
+ * (256x256, 99% zero, a few entries changed by a swizzled blit as the view
+ * moves) stayed stale for up to 8 frames about half the times it changed, and
+ * stickers sampled empty or reassigned atlas tiles (one-frame sticker
+ * flicker, 2026-11-29). RSX_ENGINE_XFER_TEX_TOUCH=0 turns it off. */
+void rsx_draw_engine_texture_bytes_wrote(u32 location, u32 offset, u32 bytes)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("RSX_ENGINE_XFER_TEX_TOUCH"); on = !(e && *e == '0'); }
+    if (!on || !g.ready || !bytes) return;
+    const u64 end = (u64)offset + bytes;
+    for (u32 i = 0; i < g.n_textures; i++) {
+        eng_texture* e = &g.textures[i];
+        if (!e->handle || e->location != location || e->offset >= end) continue;
+        const u32 span = e->depth > 1
+            ? eng_texture_span_3d(e->format, e->width, e->height, e->depth, e->levels, e->pitch)
+            : eng_texture_span(e->format, e->width, e->height, e->levels, e->pitch, (int)e->cubemap);
+        if ((u64)e->offset + span <= offset) continue;
+        e->last_hash_frame = g.frames - 1u;
+        e->last_full_frame = g.frames - ENG_TEXHASH_FULL_EVERY;
     }
 }
 
@@ -3609,6 +3725,9 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
         mask |= 1u << u;
         { u32 wlo, whi;
           static u32 last_frame = ~0u;
+          if (s_atl.on >= 0 && eng_watch_range(&wlo, &whi) && t.location == RSX_LOCATION_LOCAL &&
+              t.offset == wlo)
+              eng_atlas_sample();
           if (eng_watch_range(&wlo, &whi) && t.location == RSX_LOCATION_LOCAL && t.offset == wlo &&
               (last_frame == ~0u || g.frames - last_frame >= 300u)) {
               last_frame = g.frames;
@@ -4444,6 +4563,7 @@ static void sink_end_body(void* user, const rsx_dispatch* r)
     u32 tex_mask = sink_bind_textures(targets, n_targets, zslot, tex_used & ~dbz_bit,
                                       textures, samplers);
     if (tex_mask == ENG_INVALID) return;
+    if (s_atl.on >= 0) eng_atlas_target(0);
     if (dbz_bit && (tex_used & dbz_bit)) {
         textures[s_dbz.unit - 1u] = s_dbz.copy;
         memset(&samplers[s_dbz.unit - 1u], 0, sizeof samplers[0]);
@@ -5023,6 +5143,37 @@ static void sink_end_body(void* user, const rsx_dispatch* r)
     }
 
     const u32 uploaded = indexed ? dc.n_verts : n_draw;
+    /* RSX_ENGINE_DRAWLOG=<f0>,<f1>: every draw of frames f0..f1, one line
+     * each (target, programs, counts, hashes of vertices / constants /
+     * render state, units sampled): diff a glitched frame against its
+     * neighbours. */
+    { static int on = -1; static u32 f0, f1, idx, lastf = ~0u;
+      if (on < 0) { const char* e = getenv("RSX_ENGINE_DRAWLOG"); on = e && *e;
+                    if (on) { char* d; f0 = (u32)strtoul(e, &d, 10); f1 = *d == ',' ? (u32)strtoul(d + 1, NULL, 10) : f0; } }
+      if (on && g.frames >= f0 && g.frames <= f1) {
+          if (lastf != g.frames) { lastf = g.frames; idx = 0; }
+          rsx_dsp_texture t0u; rsx_dsp_get_texture(&g.rsx, 0, &t0u);
+          fprintf(stderr, "[dl] f %u i %u tgt 0x%08X n %u fp %016llX v %08X c %08X p %08X r %08X tex %04X t0 0x%08X zf %u/%u/%04X sc %08X %08X\n",
+                  g.frames, idx++, g.surfaces[target].offset, n_draw, (unsigned long long)fp_hash,
+                  (u32)eng_fnv4(dc.verts, uploaded * layout.stride),
+                  (u32)eng_fnv4((const u8*)g.vp_cb, ENG_VP_CB_BYTES),
+                  (u32)eng_fnv4((const u8*)g.fp_cb, fp_bytes),
+                  (u32)rsx_draw_engine_hash_render_state(&rs, 1469598103934665603ull),
+                  tex_mask, t0u.offset, rs.depth_test, rs.depth_write, rs.depth_func,
+                  rsx_dsp_reg(&g.rsx, 0x08C0), rsx_dsp_reg(&g.rsx, 0x08C4));
+      } }
+    if (s_atl.cur) {
+        s_atl.cur = 0;
+        const u64 hv = eng_fnv4(dc.verts, uploaded * layout.stride);
+        const u64 hc = eng_fnv4((const u8*)g.vp_cb, ENG_VP_CB_BYTES);
+        const u64 hp = eng_fnv4((const u8*)g.fp_cb, fp_bytes);
+        const u64 hr = rsx_draw_engine_hash_render_state(&rs, 1469598103934665603ull);
+        if (s_atl.dlo + 80 < sizeof s_atl.dl)
+            s_atl.dlo += (u32)snprintf(s_atl.dl + s_atl.dlo, sizeof s_atl.dl - s_atl.dlo,
+                                       "[fp %04X n %u v %04X c %04X p %04X r %04X] ",
+                                       (u32)(fp_hash & 0xFFFFu), n_draw, (u32)(hv & 0xFFFFu),
+                                       (u32)(hc & 0xFFFFu), (u32)(hp & 0xFFFFu), (u32)(hr & 0xFFFFu));
+    }
     const u64 fst_d = s_fst.on > 0 ? fst_ns() : 0;
     g.be->draw(g.be->user, topology, dc.verts, uploaded, layout.stride,
                indexed ? g.indices : NULL, indexed ? n_draw : 0);
@@ -5046,6 +5197,7 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
     u32 targets[RSX_BE_MAX_COLOR_TARGETS];
     const u32 n_targets = eng_current_target_set(targets);
     if (!n_targets) return;
+    if (s_atl.on >= 0 && (mask & 0xF0u)) eng_atlas_target(1);
     rp_note(targets, n_targets, 0);
     if (pd_capturing()) {
         rsx_dsp_surface zs;
@@ -5393,6 +5545,7 @@ void rsx_draw_engine_present_buffer(u32 buffer_id)
 void rsx_draw_engine_note_flip(u32 buffer_id)
 {
     g.last_flip_buffer = buffer_id & 7u;
+    if (s_atl.on >= 0) eng_atlas_flip();
 }
 
 u32 rsx_draw_engine_guest_draws(void)

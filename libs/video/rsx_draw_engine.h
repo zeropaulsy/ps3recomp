@@ -373,6 +373,9 @@ void rsx_draw_engine_note_flip(u32 buffer_id);
  * out with the same pitch take part; anything else is left alone. */
 void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 h);
 void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32 h);
+/* The RSX wrote guest bytes [offset, offset + bytes) (a 2D transfer): cached
+ * textures overlapping them are re-checked in full at their next use. */
+void rsx_draw_engine_texture_bytes_wrote(u32 location, u32 offset, u32 bytes);
 
 /* RSX_ENGINE_XFER_SHADOW=1 (opt-in): an unscaled 2D transfer from an engine
  * surface to guest memory, and the transfer bringing those bytes back into a
