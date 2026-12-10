@@ -2093,8 +2093,16 @@ int cellGcm_take_flip_pending_synced(void)
  * for >= 16 ms, like hardware. (Throttling the DRAIN at fence boundaries
  * instead starved wrap recycles and wedged the backend -- don't.) */
 #define GCM_REF_QLEN 4096
+/* One producer (the FIFO walker, under s_gcm_fifo_lock) and several consumers
+ * (the present thread and every guest thread polling ref, serialised by
+ * s_ref_pub_lock). volatile alone did not order the slot against the index:
+ * the compiler stored s_ref_qtail BEFORE the slot, so a poll landing between
+ * the two published the slot's old contents (0 on the ring's first lap) and
+ * moved on. The fence was lost and main hung at boot waiting for it
+ * ('LegalBlock', ref 0, waiting for 0x31). Hence release/acquire below. */
 static u32 s_ref_q[GCM_REF_QLEN];
-static volatile u32 s_ref_qhead = 0, s_ref_qtail = 0;   /* single producer+consumer: the ticker */
+static volatile u32 s_ref_qhead = 0, s_ref_qtail = 0;
+static SRWLOCK s_ref_pub_lock = SRWLOCK_INIT;
 
 /* A JUMP/CALL whose target has no IO mapping must not be taken. Taking one
  * teleports the walker into unmapped space, where it can never reach `put`
@@ -2335,14 +2343,19 @@ static void gcm_ref_push_at(u32 v, u32 getoff)
 {
     { static int _d = -1; if (_d < 0) _d = getenv("GCM_REFLOG") ? 1 : 0;
       if (_d) fprintf(stderr, "[refq] drained fence 0x%X at getoff=%08X\n", v, getoff); }
-    u32 t = s_ref_qtail;
-    if (t - s_ref_qhead >= GCM_REF_QLEN) {   /* overflow: drop oldest (keeps liveness) */
-        s_ref_qhead++;
+    const u32 t = s_ref_qtail;                 /* only this thread writes the tail */
+    if (t - __atomic_load_n(&s_ref_qhead, __ATOMIC_ACQUIRE) >= GCM_REF_QLEN) {
+        /* Overflow: drop the oldest (keeps liveness). The head belongs to the
+         * consumers, so move it under their lock. */
+        AcquireSRWLockExclusive(&s_ref_pub_lock);
+        if (t - s_ref_qhead >= GCM_REF_QLEN)
+            __atomic_store_n(&s_ref_qhead, t - GCM_REF_QLEN + 1u, __ATOMIC_RELEASE);
+        ReleaseSRWLockExclusive(&s_ref_pub_lock);
         static int _o = 0;
         if (PS3_LOG_FIRST(_o, 4)) fprintf(stderr, "[cellGcmSys] fence queue overflow -- oldest dropped\n");
     }
     s_ref_q[t % GCM_REF_QLEN] = v;
-    s_ref_qtail = t + 1;
+    __atomic_store_n(&s_ref_qtail, t + 1u, __ATOMIC_RELEASE);   /* slot first, then the index */
 }
 
 /* Global fence-publication counter: lets the lwmutex convoy trace correlate a
@@ -2362,8 +2375,10 @@ unsigned long long ps3_qpc_us(void)
 
 static void gcm_ref_publish_one(void)
 {
-    u32 h = s_ref_qhead;
-    if (h == s_ref_qtail) return;
+    /* Caller holds s_ref_pub_lock. The acquire pairs with the producer's
+     * release: the slot is read only after the index that covers it. */
+    const u32 h = s_ref_qhead;
+    if (h == __atomic_load_n(&s_ref_qtail, __ATOMIC_ACQUIRE)) return;
     vm_write32(GCM_CONTROL_GUEST_ADDR + 8, s_ref_q[h % GCM_REF_QLEN]);
     /* stderr, deliberately: [DRAIN] uses printf and stdout is block-buffered
      * when redirected, so its interleaving with an stderr probe is not a
@@ -2372,7 +2387,7 @@ static void gcm_ref_publish_one(void)
       if (_rd) { static unsigned long _n = 0; if (++_n <= 24)
         fprintf(stderr, "[refpub] t=%lluus #%lu wrote 0x%08X -> readback 0x%08X\n", ps3_qpc_us(), _n,
                 s_ref_q[h % GCM_REF_QLEN], vm_read32(GCM_CONTROL_GUEST_ADDR + 8)); } }
-    s_ref_qhead = h + 1;
+    __atomic_store_n(&s_ref_qhead, h + 1u, __ATOMIC_RELEASE);
     g_gcm_ref_pub_count++;
 }
 
@@ -2426,8 +2441,6 @@ void cellGcm_fifo_kick_wait(unsigned ms)
  * multi-threaded; the SPSC queue head raced and publication order broke --
  * boot froze with all threads parked on fences that were never published in
  * order). TryAcquire: a contended poll just reads the current ref. */
-static SRWLOCK s_ref_pub_lock = SRWLOCK_INIT;
-
 void cellGcm_ref_on_poll(void)
 {
     /* Pace: leave each published value observable for >= ~200us of spins
